@@ -26,6 +26,10 @@ use ulov_filedb::Db;
 use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 
+#[path = "support/names.rs"]
+mod names;
+#[path = "support/utf8.rs"]
+mod utf8;
 #[path = "support/voices.rs"]
 mod voices;
 
@@ -93,7 +97,9 @@ fn fixture(name: &str) -> String {
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/rutracker.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    names::translate("rutracker", &mut golden);
+    golden
 }
 
 fn golden_zone() -> TimeZone {
@@ -129,6 +135,8 @@ struct SiteState {
     retitle: bool,
     /// Раздел 507 отдаёт строку [`TBBT_ROW`]; в эталоне Go раздела нет.
     tbbt: bool,
+    /// Страницы — не в CP1251.
+    in_utf8: bool,
     flaky: HashSet<String>,
     last_login: Value,
 }
@@ -326,6 +334,7 @@ async fn serve_site(state: Shared) -> String {
         }
     }
 
+    let in_utf8 = state.lock().unwrap().in_utf8;
     let fixture_listing = fixture("cleared_listing.html");
     let site = Site {
         state,
@@ -335,9 +344,12 @@ async fn serve_site(state: Shared) -> String {
         synthetic: fixture("synthetic_rows.html"),
         known: rutracker::CATEGORIES.iter().map(|c| c.id).collect(),
     };
-    let app = axum::Router::new()
+    let mut app = axum::Router::new()
         .fallback(handle)
         .with_state(Arc::new(site));
+    if in_utf8 {
+        app = app.layer(axum::middleware::map_response(utf8::utf8));
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -754,6 +766,29 @@ const TBBT_ROW: &str = r#"<tr id="tr-50701" class="hl-tr">
 <td class="vf-col-last-post"><p>2026-12-18 21:47</p></td>
 </tr>
 "#;
+
+/// Страница из браузера — в UTF-8. Go читал её как CP1251, и на проде так испорчены
+/// названия 141 тысячи раздач: «РњР°С‚СЂРёС†Р°».
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_in_utf8_is_read_the_same() {
+    let mut got = Vec::new();
+    for in_utf8 in [false, true] {
+        let host = serve_site(Arc::new(Mutex::new(SiteState {
+            login_mode: "ok",
+            in_utf8,
+            ..SiteState::default()
+        })))
+        .await;
+        let (_dir, data) = tmp();
+        let cfg = config(&host, "stub-user", "stub pass&=");
+        let db = Arc::new(Db::new(cfg.clone(), &data));
+        let (cron, _) = setup(cfg, db.clone(), &data, "");
+        let r = run(&cron, "parse", "").await;
+        got.push((r.body["added"].clone(), utf8::titles(&db)));
+    }
+    assert!(got[0].1.len() > 50, "{got:?}");
+    assert_eq!(got[0], got[1]);
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn forum_507_rows_are_stored_as_serials() {

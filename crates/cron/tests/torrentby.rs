@@ -19,6 +19,8 @@ use ulov_fetch::{Fetcher, FlareBackend, domain_from_host};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, GoTime, gotime};
 
+#[path = "support/names.rs"]
+mod names;
 #[path = "support/voices.rs"]
 mod voices;
 
@@ -35,7 +37,9 @@ fn fixture(name: &str) -> String {
 
 fn golden() -> Value {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/torrentby.json");
-    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+    names::translate("torrentby", &mut golden);
+    golden
 }
 
 /// Зона, в которой генератор эталона читает даты списка (`time.Local`).

@@ -26,6 +26,7 @@ mod statics;
 pub mod stats;
 mod sync;
 pub mod synccron;
+pub mod tidycron;
 mod torznab;
 pub mod torznablang;
 pub mod trackerscron;

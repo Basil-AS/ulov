@@ -27,9 +27,10 @@ mod index;
 mod keys;
 mod maintenance;
 mod merge;
-mod rename;
+pub mod names;
 mod search;
 pub mod seasonfilter;
+mod tidy;
 pub mod tracks;
 mod value;
 mod voicematch;
@@ -48,10 +49,10 @@ pub use index::TorrentInfo;
 pub use keys::{bucket_path, md5_hex, name_to_hash, search_name};
 pub use maintenance::{BucketRestoreOutcome, SnapshotCandidate, go_bucket_error, go_errno_text};
 pub use merge::{MergeResult, find_by_tracker_id, merge_torrent, torrent_id_from_url};
-pub use rename::{RenameRule, Renamed};
 pub use search::{
     IdTitles, JackettResult, QualityRow, Qualitys, SearchParams, TitleKind, TorrentsParams,
 };
+pub use tidy::{RULES as TIDY_RULES, Tidied};
 pub use value::{
     Bucket, Torrent, as_float, as_int, as_string, as_string_slice, go_float_to_int, torrent_key,
     torrent_time, torrent_time_zoned,

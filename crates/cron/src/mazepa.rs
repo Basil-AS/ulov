@@ -32,7 +32,7 @@ use regex::Regex;
 use ulov_config::TrackerSettings;
 use ulov_fetch::{FetchOptions, cookie_names, domain_from_host};
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::{Torrent, gostr, gourl, search_name};
+use ulov_filedb::{Torrent, gostr, gourl, names, search_name};
 
 use crate::cycle::{self, Cycle, Task, Tasks};
 use crate::goregex::re;
@@ -393,7 +393,7 @@ impl Parser {
                 continue;
             }
             let title = html_unescape(&raw_title).trim().to_string();
-            let (name, original, year) = parse_names_advanced(&title);
+            let (name, original, year) = clean_names(&title, types.as_slice());
             let topic_url = format!("{host}/viewtopic.php?t={tid}");
 
             // Magnet — сначала из строки, потом из базы, и только потом
@@ -425,7 +425,7 @@ impl Parser {
                 url: topic_url,
                 title: title.clone(),
                 name: name.clone(),
-                original_name: first_non_empty(&[&original, &name]).to_string(),
+                original_name: original.clone(),
                 magnet,
                 size_name: parse_size_name(block),
                 quality: quality_of(&title),
@@ -436,7 +436,7 @@ impl Parser {
                 update_time: now.clone(),
                 relased: year,
                 search_name: search_name(&name),
-                search_orig: search_name(first_non_empty(&[&original, &name])),
+                search_orig: search_name(&original),
                 ..TorrentRecord::default()
             };
             out.push(record.to_map());
@@ -451,7 +451,7 @@ impl Parser {
 
     /// `storedMagnet`: magnet, уже сохранённый для этой темы.
     async fn stored_magnet(&self, name: &str, original: &str, topic_url: &str) -> String {
-        let key = ulov_filedb::name_to_hash(name, first_non_empty(&[original, name]));
+        let key = ulov_filedb::name_to_hash(name, original);
         if key == ":" || key.trim().is_empty() {
             return String::new();
         }
@@ -931,6 +931,15 @@ pub fn parse_names_advanced(title: &str) -> (String, String, i64) {
         original = name;
     }
     (clean_title(name), clean_title(original), year)
+}
+
+/// Имена, из которых строится ключ бакета: [`parse_names_advanced`] и общая чистка
+/// ([`names`]).
+fn clean_names(title: &str, types: &[&str]) -> (String, String, i64) {
+    let (name, original, year) = parse_names_advanced(title);
+    let original = first_non_empty(&[&original, &name]);
+    let (name, original) = names::clean(title, &name, original, types);
+    (name, original, year)
 }
 
 /// `cleanTitle`: без года, сезона, `S01E02` и пометок качества.

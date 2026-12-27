@@ -158,7 +158,7 @@ fn listing_fallbacks_and_dedupe_are_deterministic() {
     let names = build_hor_breaker_name_map(body);
     let rows = collect_from_episode_links(body, host, &names);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["name"], "Имя &amp;");
+    assert_eq!(rows[0]["name"], "Имя &");
     assert_eq!(rows[0]["originalname"], "Name &");
     assert_eq!(
         rows[0]["url"],

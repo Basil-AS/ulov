@@ -81,9 +81,9 @@ fn a_record_from_the_api() {
         "Шоу Воли / Volya 4 сезон (43 выпуск) (2024) WEB-DL 1080p | AVC"
     );
 
-    // У фильма «сезон» — часть имени.
-    let film = one(&api_item(6, T0, "movie", "Охота 2 сезон", "")).unwrap();
-    assert_eq!(film["name"], "Охота 2 сезон");
+    // У фильма «сезон» без номера — часть имени.
+    let film = one(&api_item(6, T0, "movie", "Сезон охоты", "")).unwrap();
+    assert_eq!(film["name"], "Сезон охоты");
 
     // Чужие разделы, без номера, времени и имени; пустой элемент.
     let with = |path: &str, to: Value| {

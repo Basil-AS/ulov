@@ -37,8 +37,8 @@ use ulov_cron::goregex::re;
 use ulov_cron::{bitru, gojson as cron_json, knaben};
 use ulov_filedb::gourl::Url;
 use ulov_filedb::{
-    Bucket, GoTime, Torrent, gostr, gotime, name_to_hash, recompute_voices, search_name,
-    torrent_time, update_full_details,
+    Bucket, GoTime, Torrent, gostr, gotime, name_to_hash, names, recompute_voices, search_name,
+    torrent_key, torrent_time, update_full_details,
 };
 
 use crate::admin::{bad_ip, is_local_request};
@@ -527,23 +527,27 @@ pub(crate) fn fix_knaben_names(s: &Server, req: &Request) -> Response {
             let suffix = KNABEN_SUFFIX.find(&source).map_or("", |m| m.as_str());
             let base = &source[..source.len() - suffix.len()];
             let new_title = knaben::build_title_for_filedb(base.trim_end_matches(' ')) + suffix;
-            let name_changed =
-                new_name != s_str(t.get("name")) || new_name != s_str(t.get("originalname"));
-            let relased_changed = new_relased != s_int(t.get("relased"));
-            let title_changed = new_title != s_str(t.get("title"));
-            if !name_changed && !relased_changed && !title_changed {
-                continue;
-            }
-            let record = Arc::make_mut(t);
+            let mut record = Torrent::clone(t);
             record.insert("name".into(), json!(new_name));
             record.insert("originalname".into(), json!(new_name));
             record.insert("relased".into(), json!(new_relased));
             record.insert("title".into(), json!(new_title));
             record.insert("_sn".into(), json!(search_name(&new_name)));
             record.insert("_so".into(), json!(search_name(&new_name)));
+            // Как у парсера: одно имя вместо «Имя / Name 2x Dub».
+            names::clean_record(&mut record);
+            let same = |k: &str| s_str(record.get(k)) == s_str(t.get(k));
+            if same("name")
+                && same("originalname")
+                && same("title")
+                && new_relased == s_int(t.get("relased"))
+            {
+                continue;
+            }
+            let new_key = torrent_key(&record);
+            *t = Arc::new(record);
             changed = true;
             updated += 1;
-            let new_key = name_to_hash(&new_name, &new_name);
             if moves_to(&new_key, key) {
                 moves.push((url.clone(), t.clone(), new_key));
             }

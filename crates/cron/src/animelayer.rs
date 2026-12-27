@@ -33,7 +33,7 @@ use regex::Regex;
 use ulov_config::TrackerSettings;
 use ulov_fetch::{FetchOptions, cookie_names, domain_from_host};
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::{Draft, Torrent, gostr, gourl, merge_torrent, name_to_hash, search_name};
+use ulov_filedb::{Draft, Torrent, gostr, gourl, merge_torrent, name_to_hash, names, search_name};
 
 use crate::goregex::re;
 use crate::record::TorrentRecord;
@@ -745,6 +745,8 @@ pub fn parse_listing(
         if name.trim().is_empty() {
             continue;
         }
+        // Из имён строится ключ бакета.
+        let (name, original) = names::clean(&title, &name, &original, &["anime"]);
         rows.push(Row {
             url: format!(
                 "{}/{}/",

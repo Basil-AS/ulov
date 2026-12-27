@@ -184,6 +184,16 @@ fn build_torrent() {
     );
     // Запись без magnet бесполезна и не сохраняется.
     assert!(anibelka::build_torrent("https://anibelka.com", &it, &info, "", "").is_none());
+    // Сезон в имени — отличие от Go.
+    let it = ListingItem {
+        topic_id: "1".into(),
+        title: "[rus] Чаки 2 сезон / Chucky Season 2 [TV][2026]".into(),
+    };
+    let rec = anibelka::build_torrent("https://anibelka.com", &it, &info, magnet, "").unwrap();
+    assert_eq!(
+        (&rec["name"], &rec["originalname"], &rec["_so"]),
+        (&json!("Чаки"), &json!("Chucky"), &json!("chucky"))
+    );
 }
 
 /// Парсер должен оставаться анонимным: файл, скачанный под учётной записью,

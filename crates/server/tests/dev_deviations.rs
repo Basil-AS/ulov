@@ -345,6 +345,41 @@ async fn fix_knaben_names_is_idempotent() {
     assert_eq!(t["relased"], 2019);
 }
 
+/// Имена чистятся, как у парсера, даже если название раздачи верное.
+#[tokio::test(flavor = "multi_thread")]
+async fn knaben_names_are_clean() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = server(tmp.path(), "");
+    let url = "https://knaben.test/1";
+    let mut t = rec("knaben", url, "Чаки / Chucky", "Чаки / Chucky", T1);
+    t.insert(
+        "title".into(),
+        json!("Чаки / Chucky (2025) 1080p | rutracker"),
+    );
+    t.insert("relased".into(), json!(2025));
+    put(
+        &s.db,
+        "Чаки / Chucky",
+        "Чаки / Chucky",
+        vec![(url.into(), Some(t))],
+    );
+    s.db.save_changes_to_file_now().unwrap();
+    for updated in [1, 0] {
+        let (_, r) = get(&s, "/dev/fixknabennames").await;
+        assert_eq!(
+            r,
+            json!({"ok": true, "processed": 1, "updated": updated, "migrated": updated})
+        );
+        let b = s.db.open_read(&name_to_hash("Чаки", "Chucky")).unwrap();
+        let t = b[url].as_ref().unwrap();
+        assert_eq!(
+            (&t["name"], &t["originalname"]),
+            (&json!("Чаки"), &json!("Chucky"))
+        );
+        assert_eq!((&t["_sn"], &t["_so"]), (&json!("чаки"), &json!("chucky")));
+    }
+}
+
 /// Go показывает первые 30 знаков куки; здесь — только имена.
 #[tokio::test(flavor = "multi_thread")]
 async fn testfetch_shows_cookie_names_only() {

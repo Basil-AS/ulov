@@ -194,6 +194,23 @@ fn names_dates_sizes() {
     assert_eq!(quality_of("x 1080i"), 480);
 }
 
+/// После общей чистки оригинал не бывает пустым: иначе magnet известной раздачи
+/// искался бы не в том бакете.
+#[test]
+fn clean_names_for_the_key() {
+    for (title, want) in [
+        ("Чаки / Chucky [S01] (2021) WEB-DL", ("Чаки", "Chucky")),
+        ("Чаки / S01E02 (2021) WEB-DL", ("Чаки", "Чаки")),
+        (
+            "Без обличчя / Face/Off (1997) BDRip-AVC 3xUkr/Eng",
+            ("Без обличчя", "Face/Off"),
+        ),
+    ] {
+        let (name, original, _) = clean_names(title, &["serial"]);
+        assert_eq!((&*name, &*original), want, "{title}");
+    }
+}
+
 // ------------------------------------------------------------ повторный вход
 
 struct NoFlare;

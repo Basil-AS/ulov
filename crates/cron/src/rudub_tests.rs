@@ -131,6 +131,21 @@ fn headings_episodes_and_links() {
     }
     assert_eq!(title(" ", "X", ""), None);
     assert_eq!(parse_release("<p>404</p>", "1"), None);
+    // Год в имени ключу не нужен, а номер сезона у фильма — часть имени.
+    let names = |h1: &str, original: &str, season: &str| {
+        let r = parse_release(&article(h1, original, season, ""), "1").unwrap();
+        (r.name, r.original)
+    };
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(
+        names("Тьма (2024) — 2 сезон (2026)", "Dark (2024)", ""),
+        pair("Тьма", "Dark")
+    );
+    assert_eq!(names("Дом Season 2 — 2 сезон", "", ""), pair("Дом", "Дом"));
+    assert_eq!(
+        names("Дом Season 2", "", ""),
+        pair("Дом Season 2", "Дом Season 2")
+    );
 
     let links = r#"<a href="/dl/7/720/">720p</a><a class="b" href="https://x/dl/7/uhd" rel="n">4K</a>
 <a href="/dl/7/1080/">1080p</a><a href="/dl/7/1080b/">1080p</a><a href="/dl/7/xvid/">XviD</a>"#;

@@ -21,6 +21,9 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/names.rs"]
+mod names;
+
 const GUEST_HEADER: &str =
     r#"<a rel="nofollow" href="/account/login"><i class="material-icons">input</i></a>"#;
 const MEMBER_HEADER: &str = r#"<a rel="nofollow" href="/account/logout">Выход</a>"#;
@@ -42,7 +45,9 @@ fn fixture(name: &str) -> Option<Vec<u8>> {
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/anifilm.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    names::translate("anifilm", &mut golden);
+    golden
 }
 
 struct NoFlare;

@@ -6,6 +6,9 @@
 //! обычно в ответе; если его нет, он берётся из `.torrent` по `link`. Имя и
 //! год выводятся из названия релиза шаблонами Go. Ответ читается с
 //! семантикой `encoding/json` ([`crate::gojson`]): негодный JSON — ошибка.
+//!
+//! Отличие от Go: раздача, которая уже записана парсером самого трекера,
+//! пропускается.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -259,6 +262,13 @@ impl Parser {
             let bucket = &buckets[&key];
             let exists = bucket.contains_key(&url);
             let existing = bucket.get(&url).cloned().flatten();
+            // Адреса у поисковика чужие. Раздачу, которую записал парсер самого
+            // трекера, не трогаем: иначе они переписывали бы её друг у друга.
+            let owner = existing.as_ref().map(|t| as_string(t.get("trackerName")));
+            if owner.is_some_and(|o| !o.is_empty() && o != TRACKER) {
+                n.skipped += 1;
+                continue;
+            }
             let field = |t: Option<&Torrent>, k: &str| {
                 t.map(|t| as_string(t.get(k)).trim().to_string())
                     .unwrap_or_default()
@@ -417,14 +427,14 @@ pub fn map_hit(h: &Hit, now: GoTime) -> Option<Torrent> {
         relased,
         quality: quality_from_title(&title)
             .unwrap_or_else(|| quality_from_category_id(&h.category_id)),
-        name: name.clone(),
+        search_orig: search_name(&name),
+        name,
         ..TorrentRecord::default()
     }
     .to_map();
     if h.magnet_url.trim().is_empty() && !h.link.trim().is_empty() {
         res.insert("_sn".into(), Value::from(h.link.trim()));
     }
-    res.insert("_so".into(), Value::from(search_name(&name)));
     Some(res)
 }
 

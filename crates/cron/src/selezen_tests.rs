@@ -168,35 +168,6 @@ fn parse_page_html_reads_the_capture() {
     assert_eq!(rows[5]["_so"], "tedlasso");
 }
 
-/// Все виды скобок с сериями, какие нашлись на проде, и скобки, которые остаются.
-#[test]
-fn episodes_leave_the_original_title() {
-    for (title, want) in [
-        ("Turn of the Tide [01х01-07 из 07]", "Turn of the Tide"),
-        ("Nocturne [01x01 из 10]", "Nocturne"),
-        ("Dexter [02x01-07 их 10]", "Dexter"),
-        ("Show [01-02х01-18 из 20]", "Show"),
-        ("Show [1Х05]", "Show"),
-        ("One Piece [S02]", "One Piece"),
-        ("One Piece [s01-02]", "One Piece"),
-        ("One Piece [S01-S02]", "One Piece"),
-        ("Show [S01] [01x01-08 из 08]", "Show"),
-        ("[S01]", ""),
-        ("Blade Runner [Final Cut]", "Blade Runner [Final Cut]"),
-        ("Evangelion [1.0]", "Evangelion [1.0]"),
-        ("Sudoku [9 x 9]", "Sudoku [9 x 9]"),
-        ("Show 01x05", "Show 01x05"),
-        ("Show [S01", "Show [S01"),
-    ] {
-        assert_eq!(clean_original(title), want, "{title:?}");
-        // Прежний бакет такой записи найдётся по ключу.
-        if clean_original(title) != title {
-            let key = name_to_hash("Имя", title);
-            assert!(EPISODES_IN_KEY.is_match(&key), "{key}");
-        }
-    }
-}
-
 /// Даты, которые пропускает шаблон списка (`DD.MM.YYYY HH:MM`); ответы — от
 /// `time.ParseInLocation`.
 #[test]
@@ -241,8 +212,8 @@ fn names() {
         ("", "", "", 0, ""),
         ("Имя / Оригинал / Третье / Четвёртое (2019)", "", "", 0, "Имя"),
         ("Имя / Original (0000)", "Имя", "Original", 0, "Имя"),
-        ("Имя / Original [S01] (2020)", "Имя", "Original", 2020, "Имя"),
-        ("Имя / Second [S01] / Original [1x05 из 8] (2020)", "Имя", "Original", 2020, "Имя"),
+        ("Имя / Original [S01] (2020)", "Имя", "Original [S01]", 2020, "Имя"),
+        ("Имя / Second [S01] / Original [1x05 из 8] (2020)", "Имя", "Original [1x05 из 8]", 2020, "Имя"),
     ];
     for (title, name, orig, year, fallback) in cases {
         assert_eq!(

@@ -341,6 +341,24 @@ fn original_from_filename_cases() {
         ("S01.1080p.Ru.Ultradox.torrent", ""),
         ("2026.D.BDRip.torrent", ""),
         ("Name.Without.Stop.torrent", ""),
+        (
+            "Keep+the+Change+2017.P.WEB-DLRip.avi.torrent",
+            "Keep the Change",
+        ),
+        (
+            "Je_suis_un_soldat_2016.P.HDTVRip.torrent",
+            "Je suis un soldat",
+        ),
+        (
+            "The+mad+king+of+taipei.2o18.P.WEB-DL.torrent",
+            "The mad king of taipei",
+        ),
+        (
+            "Un+Portero+Muy+Improbable+%282026%29.mkv",
+            "Un Portero Muy Improbable (2026)",
+        ),
+        ("100%.Wolf.2020.avi", "100% Wolf"),
+        ("Wolf..Cub.2O18.avi", "Wolf Cub"),
         ("", ""),
     ];
     for (dn, want) in cases {

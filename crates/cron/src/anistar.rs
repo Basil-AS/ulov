@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 use regex::Regex;
 use serde_json::Value;
 use ulov_config::TrackerSettings;
-use ulov_fetch::decode_cp1251;
+use ulov_fetch::decode_cp1251_page;
 use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::{Draft, Torrent, as_string, merge_torrent, name_to_hash, search_name};
 
@@ -263,7 +263,7 @@ impl Parser {
         if res.status == 403 {
             return None;
         }
-        let body = decode_cp1251(&res.body);
+        let body = decode_cp1251_page(&res.body);
         (!body.is_empty()).then_some(body)
     }
 

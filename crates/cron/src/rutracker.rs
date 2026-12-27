@@ -39,7 +39,7 @@ use regex::Regex;
 use serde_json::json;
 use ulov_config::TrackerSettings;
 use ulov_fetch::{
-    FetchOptions, cookie_names, decode_cp1251, domain_from_host, go_duration, merge_cookies,
+    FetchOptions, cookie_names, decode_cp1251_page, domain_from_host, go_duration, merge_cookies,
 };
 use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::{Draft, Torrent, as_string, gourl, merge_torrent};
@@ -545,7 +545,7 @@ impl Parser {
         }
         // «Cloudflare не пустил к phpBB» и «rutracker отверг учётные данные»
         // требуют совсем разного.
-        let text = decode_body(&res.body);
+        let text = decode_cp1251_page(&res.body);
         if mitigated == "challenge" || looks_like_cf_challenge(&text) {
             tracing::info!(
                 "rutracker: login POST was challenged by cloudflare — retrying through the browser"
@@ -632,7 +632,7 @@ impl Parser {
         if cookie_str.contains("bb_session") {
             return (cookie_str, BrowserLogin::Ok);
         }
-        if looks_like_cf_challenge(&decode_body(body.as_bytes())) {
+        if looks_like_cf_challenge(&decode_cp1251_page(body.as_bytes())) {
             tracing::info!("rutracker: the browser form was challenged by cloudflare as well");
             return (cookie_str, BrowserLogin::Challenged);
         }
@@ -724,7 +724,7 @@ impl Parser {
                     continue;
                 }
             };
-            let text = decode_body(&res.body);
+            let text = decode_cp1251_page(&res.body);
             if looks_like_cf_challenge(&text) || (res.status == 403 && text.trim().is_empty()) {
                 tracing::info!(
                     "rutracker: fetch {} elapsed={elapsed:?} attempt={} url={url} — cloudflare challenge",
@@ -1374,24 +1374,6 @@ pub fn looks_like_cf_challenge(body: &str) -> bool {
         return true;
     }
     body.contains("<title>Just a moment")
-}
-
-/// `decodeRutrackerBody`: CP1251, если в нём есть метка страницы rutracker;
-/// иначе UTF-8, если метка есть в нём (тело из браузера уже в UTF-8).
-///
-/// Сохранено как в Go: «rutracker» — латиница и в CP1251 выглядит так же,
-/// поэтому страница из браузера с этим словом тоже читается как CP1251, и
-/// кириллица в ней портится.
-pub fn decode_body(data: &[u8]) -> String {
-    let text = decode_cp1251(data);
-    if text.contains("rutracker") || text.contains("торрент") {
-        return text;
-    }
-    let raw = String::from_utf8_lossy(data);
-    if raw.contains("rutracker") || raw.contains("торрент") {
-        return raw.into_owned();
-    }
-    text
 }
 
 /// `match1`: первая группа, обрезанная.

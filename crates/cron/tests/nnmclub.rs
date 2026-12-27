@@ -19,6 +19,10 @@ use ulov_fetch::{Fetcher, FlareBackend, domain_from_host};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, GoTime, gotime};
 
+#[path = "support/names.rs"]
+mod names;
+#[path = "support/utf8.rs"]
+mod utf8;
 #[path = "support/voices.rs"]
 mod voices;
 
@@ -48,7 +52,9 @@ fn fixture(name: &str) -> Vec<u8> {
 
 fn golden() -> Value {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/nnmclub.json");
-    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+    names::translate("nnmclub", &mut golden);
+    golden
 }
 
 /// Зона, в которой генератор эталона читает даты списка (`time.Local`).
@@ -133,6 +139,11 @@ fn short_page(cat: &str, rows: &[u8]) -> Vec<u8> {
 
 /// Тот же сайт, что у `nnmclubSite` в tools/cron-golden/nnmclub.go.
 async fn serve_site(site: Shared) -> String {
+    serve(site, false).await
+}
+
+/// `in_utf8` — тот же сайт, но не в CP1251.
+async fn serve(site: Shared, in_utf8: bool) -> String {
     async fn handle(
         axum::extract::State(s): axum::extract::State<Shared>,
         uri: Uri,
@@ -195,7 +206,10 @@ async fn serve_site(site: Shared) -> String {
         )
             .into_response()
     }
-    let app = axum::Router::new().fallback(handle).with_state(site);
+    let mut app = axum::Router::new().fallback(handle).with_state(site);
+    if in_utf8 {
+        app = app.layer(axum::middleware::map_response(utf8::utf8));
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -401,4 +415,21 @@ async fn statuses_without_a_crawl() {
     );
     let s = site.lock().unwrap();
     assert_eq!((s.logins, s.pages), (0, 0));
+}
+
+/// Сайт в UTF-8 читается так же, а не превращается в «РњР°С‚СЂРёС†Р°».
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_in_utf8_is_read_the_same() {
+    let mut got = Vec::new();
+    for in_utf8 in [false, true] {
+        let host = serve(Shared::default(), in_utf8).await;
+        let (_dir, data) = tmp();
+        let cfg = config(&host, "", "", "");
+        let db = Arc::new(Db::new(cfg.clone(), &data));
+        let cron = setup(cfg, db.clone(), &data, None);
+        let r = run(&cron, "parse", "").await;
+        got.push((r.body["added"].clone(), utf8::titles(&db)));
+    }
+    assert!(got[0].1.len() > 10, "{got:?}");
+    assert_eq!(got[0], got[1]);
 }

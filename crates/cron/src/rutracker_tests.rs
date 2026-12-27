@@ -414,7 +414,7 @@ fn login_form_is_encoded_like_url_values() {
 
 #[test]
 fn cf_challenge_is_not_mistaken_for_an_empty_listing() {
-    let body = decode_body(&fixture("cf_challenge.html"));
+    let body = decode_cp1251_page(&fixture("cf_challenge.html"));
     assert!(looks_like_cf_challenge(&body));
     assert!(!looks_like_login_form(&body));
     assert_eq!(body.split(r#"class="torTopic""#).count(), 1);
@@ -422,7 +422,7 @@ fn cf_challenge_is_not_mistaken_for_an_empty_listing() {
 
 #[test]
 fn cleared_page_is_not_mistaken_for_a_challenge() {
-    let body = decode_body(&fixture("cleared_listing.html"));
+    let body = decode_cp1251_page(&fixture("cleared_listing.html"));
     assert!(!looks_like_cf_challenge(&body));
     assert_eq!(body.matches(r#"class="torTopic""#).count(), 50);
     assert!(body.contains("/cdn-cgi/challenge-platform/"));
@@ -472,22 +472,13 @@ fn looks_like_cf_challenge_table() {
     }
 }
 
+/// Страница из браузера — уже в UTF-8. Go читал её как CP1251.
 #[test]
-fn decode_body_handles_both_charsets() {
-    let cp1251 = [0xf2, 0xee, 0xf0, 0xf0, 0xe5, 0xed, 0xf2];
-    assert_eq!(decode_body(&cp1251), "торрент");
-    assert_eq!(decode_body("торрент".as_bytes()), "торрент");
-}
-
-#[test]
-fn a_utf8_page_naming_rutracker_is_read_as_cp1251_like_go() {
-    // Латинская метка совпадает в обеих кодировках: тело из браузера тоже
-    // читается как CP1251. Так в Go; кириллица при этом портится.
-    let body = "rutracker: Фильм".as_bytes();
-    let text = decode_body(body);
-    assert!(text.starts_with("rutracker: "));
-    assert_ne!(text, "rutracker: Фильм");
-    assert_eq!(text, decode_cp1251(body));
+fn a_page_is_read_in_its_own_charset() {
+    assert_eq!(decode_cp1251_page(&[0xf2, 0xee, 0xf0]), "тор");
+    for page in ["rutracker: Фильм", "торрент", "rutracker", ""] {
+        assert_eq!(decode_cp1251_page(page.as_bytes()), page);
+    }
 }
 
 #[test]

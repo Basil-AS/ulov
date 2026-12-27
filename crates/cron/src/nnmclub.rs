@@ -33,7 +33,9 @@ use std::time::Duration;
 use jiff::tz::TimeZone;
 use regex::Regex;
 use ulov_config::TrackerSettings;
-use ulov_fetch::{FetchOptions, cookie_names, decode_cp1251, domain_from_host, merge_cookies};
+use ulov_fetch::{
+    FetchOptions, cookie_names, decode_cp1251, decode_cp1251_page, domain_from_host, merge_cookies,
+};
 use ulov_filedb::gostr;
 use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::{Torrent, gourl, search_name};
@@ -567,7 +569,7 @@ impl Parser {
             .get(url, &ts)
             .await
             .map_err(|e| CronError::new(e.to_string()))?;
-        Ok((res.status, decode_cp1251(&res.body)))
+        Ok((res.status, decode_cp1251_page(&res.body)))
     }
 
     /// `parsePage`: раздачи страницы раздела. Не 2xx, чужая страница и

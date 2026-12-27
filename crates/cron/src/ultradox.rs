@@ -31,7 +31,7 @@ use regex::Regex;
 use ulov_config::TrackerSettings;
 use ulov_fetch::FetchOptions;
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::{Torrent, gostr, search_name};
+use ulov_filedb::{Torrent, gostr, gourl, search_name};
 
 use crate::cycle::{self, Cycle, Task, Tasks};
 use crate::goregex::re;
@@ -933,9 +933,20 @@ fn trim_metadata_blocks(title: &str) -> &str {
 /// `originalFromFilename`: латинское название из имени `.torrent` — всё до
 /// первого года, сезона, разрешения или метки источника, без `US`/`UK` в
 /// конце. Ничего латинского — пусто.
+///
+/// Отличие от Go: слова бывают разделены и плюсами с подчёркиваниями
+/// («Keep+the+Change+2017»), а ноль в годе — строчной `o`. Go брал такое имя
+/// целиком, до следующей точки.
 pub fn original_from_filename(dn: &str) -> String {
-    let base = dn.strip_suffix(".torrent").unwrap_or(dn);
-    let tokens: Vec<&str> = base.split('.').collect();
+    let dn = gourl::query_unescape(dn).map_or_else(
+        || dn.to_owned(),
+        |b| String::from_utf8_lossy(&b).into_owned(),
+    );
+    let base = dn.strip_suffix(".torrent").unwrap_or(&dn);
+    let tokens: Vec<&str> = base
+        .split(['.', ' ', '_'])
+        .filter(|t| !t.is_empty())
+        .collect();
     let Some(end) = tokens.iter().position(|t| is_dn_stop_token(t)) else {
         return String::new();
     };
@@ -960,7 +971,7 @@ pub fn original_from_filename(dn: &str) -> String {
 
 /// `isDNStopToken`: год и разрешение — после замены `O` на ноль.
 fn is_dn_stop_token(tok: &str) -> bool {
-    let norm = tok.replace('O', "0");
+    let norm = tok.replace(['O', 'o'], "0");
     DN_YEAR.is_match(&norm)
         || DN_RES.is_match(&norm)
         || DN_SEASON.is_match(tok)

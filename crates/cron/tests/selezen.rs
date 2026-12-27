@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ use ulov_fetch::{Fetcher, FlareBackend};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, GoTime, gotime};
 
+#[path = "support/names.rs"]
+mod names;
 #[path = "support/pauses.rs"]
 mod pauses;
 use pauses::pages_and_pauses;
@@ -54,7 +57,9 @@ fn fixture(name: &str) -> String {
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/selezen.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    names::translate("selezen", &mut golden);
+    golden
 }
 
 struct NoFlare;
@@ -429,19 +434,9 @@ fn tmp_in(root: &Path, name: &str) -> PathBuf {
     d
 }
 
-/// Осознанные отличия базы от Go: сезон и серии не попадают в оригинальное имя
-/// («Ted Lasso [04x01-02 из 10]»), и раздача с новым адресом не остаётся на прежнем.
+/// Осознанное отличие базы от Go: раздача с новым адресом не остаётся на прежнем.
 fn as_ours(want: &mut Value) {
-    let buckets = want["buckets"].as_object_mut().unwrap();
-    let mut rows = buckets.remove("тедлассо:tedlasso04x0102из10").unwrap();
-    for row in rows.as_object_mut().unwrap().values_mut() {
-        assert_eq!(row["originalname"], "Ted Lasso [04x01-02 из 10]");
-        row["originalname"] = json!("Ted Lasso");
-        row["_so"] = json!("tedlasso");
-    }
-    assert!(buckets.insert("тедлассо:tedlasso".into(), rows).is_none());
-
-    let moved = buckets["фальшивомонетчик:laffairebojarski"]
+    let moved = want["buckets"]["фальшивомонетчик:laffairebojarski"]
         .as_object_mut()
         .unwrap();
     assert_eq!(moved.len(), 2);
@@ -733,10 +728,10 @@ async fn delays_between_pages() {
     }
 }
 
-/// Записи, которые прежние версии (и Go) завели под именем с сериями, первый же
-/// прогон сводит в одну под верным именем.
+/// Записи, которые прежние версии (и Go) завели под именем с сериями, проход по базе
+/// сводит в одну под верным именем, вместе с той, что принёс парсер.
 #[tokio::test(flavor = "multi_thread")]
-async fn old_copies_are_merged_on_the_first_run() {
+async fn old_copies_are_merged() {
     let site = Arc::new(Mutex::new(Site {
         pager: 7,
         maint: "4",
@@ -774,9 +769,11 @@ async fn old_copies_are_merged_on_the_first_run() {
     let reply = call(&run, "parse", "", &host).await;
     assert_eq!(
         (&reply["body"]["added"], &reply["body"]["updated"]),
-        (&json!(9), &json!(1)),
+        (&json!(10), &json!(0)),
         "{reply}"
     );
+    let done = db.tidy(&AtomicBool::new(false)).unwrap();
+    assert_eq!((done.renamed, done.outdated), (4, 3));
     let keys: Vec<String> = db
         .master_entries()
         .into_keys()

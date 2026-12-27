@@ -18,9 +18,6 @@
 //! Отличия от Go:
 //! - Форма входа уходит через общий [`ulov_fetch::Fetcher`] (отпечаток Chrome,
 //!   прокси трекера), а не отдельным `http.Client` с отпечатком Go.
-//! - Сезон и серии в оригинальное имя не попадают ([`clean_original`]). У Go
-//!   раздача с каждой новой серией записывалась заново, под новым именем.
-//!   Прежние записи переносит первый же прогон ([`Parser::rename_old_records`]).
 //! - Раздача, у которой сменился адрес, на прежнем не остаётся.
 
 use std::collections::BTreeMap;
@@ -33,9 +30,7 @@ use regex::Regex;
 use ulov_config::TrackerSettings;
 use ulov_fetch::{FetchOptions, cookie_names, domain_from_host};
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::{
-    Draft, RenameRule, Torrent, gostr, gourl, merge_torrent, name_to_hash, search_name,
-};
+use ulov_filedb::{Draft, Torrent, gostr, gourl, merge_torrent, name_to_hash, search_name};
 
 use crate::cycle::{self, Cycle, Task};
 use crate::goregex::re;
@@ -78,12 +73,6 @@ static MOVIE_SHORT: LazyLock<Regex> =
     LazyLock::new(|| re(r"^([^/\(]+) / ([^/\(]+) \(([0-9]{4})\)"));
 static SERIAL_SEASON: LazyLock<Regex> = LazyLock::new(|| re(r"\[S\d+\]"));
 static SERIAL_EPISODE: LazyLock<Regex> = LazyLock::new(|| re(r"\[\d+[xх]\d+"));
-/// Сезон и серии в квадратных скобках: `[S01]`, `[S01-02]`, `[01x01-09 из 10]`,
-/// `[01-02х01-18 из 20]`; `x` — и латиницей, и кириллицей.
-static EPISODES: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)\s*\[(?:S\d+(?:-S?\d+)?|\d+(?:-\d+)?[xх]\d+[^\]]*)\]"));
-/// Они же в ключе бакета, где остаются только буквы и цифры.
-static EPISODES_IN_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"s\d|\d[xх]\d"));
 static CLEAN_SPACE: LazyLock<Regex> = LazyLock::new(|| re(r"[\t\r\n\x{00A0} ]+"));
 static BAD_ANIME_MARKER: LazyLock<Regex> = LazyLock::new(|| re(r">Аниме</a>"));
 static MULT_MARKER: LazyLock<Regex> = LazyLock::new(|| re(r">Мульт|>мульт"));
@@ -105,8 +94,6 @@ pub struct Parser {
     latest: AtomicBool,
     tasks: Mutex<Vec<Task>>,
     session: Mutex<Session>,
-    /// Записи с сериями в имени уже перенесены ([`Parser::rename_old_records`]).
-    renamed: tokio::sync::OnceCell<()>,
     /// Домен сохранённой сессии — от хоста при запуске, как в Go.
     domain: String,
 }
@@ -128,7 +115,6 @@ impl Parser {
                 cookie: saved,
                 last_attempt: None,
             }),
-            renamed: tokio::sync::OnceCell::new(),
             domain,
         }
     }
@@ -422,34 +408,10 @@ impl Parser {
         Ok(html_unescape(&match_decode(&MAGNET, &body)))
     }
 
-    /// Переносит записи, в оригинальном имени которых сезон и серии, под верное
-    /// имя. Раз за время работы: новые такие записи может принести только `/sync`.
-    async fn rename_old_records(&self) {
-        let db = self.ctx.db.clone();
-        let done = tokio::task::spawn_blocking(move || {
-            db.rename_originals(&RenameRule {
-                tracker: TRACKER,
-                key: &EPISODES_IN_KEY,
-                original: clean_original,
-                id: item_id,
-            })
-        });
-        match done.await {
-            Ok(r) if r.records > 0 => tracing::info!(
-                "selezen: {} records had episodes in the original title: moved, {} outdated copies removed",
-                r.records,
-                r.outdated
-            ),
-            Ok(_) => {}
-            Err(e) => tracing::warn!("selezen: renaming old records: {e}"),
-        }
-    }
-
     /// `saveTorrents`: строки страницы в базу. Запись того же номера под
     /// другим адресом отдаёт свой magnet; иначе он качается со страницы
     /// раздачи.
     async fn save(&self, cookie: &str, torrents: Vec<Torrent>) -> Result<Saved, CronError> {
-        self.renamed.get_or_init(|| self.rename_old_records()).await;
         let cfg = self.ctx.config();
         let plog = ParserLog::new(
             TRACKER,
@@ -874,11 +836,6 @@ pub fn parse_create_time(s: &str) -> Option<GoTime> {
     (!t.is_zero()).then_some(t)
 }
 
-/// Оригинальное имя без сезона и серий в скобках. Прочие скобки остаются.
-pub fn clean_original(original: &str) -> String {
-    EPISODES.replace_all(original, "").trim().to_string()
-}
-
 /// `parseNames`: (имя, оригинал, год) из «Имя / … / Оригинал (ГГГГ)» или
 /// «Имя / Оригинал (ГГГГ)».
 pub fn parse_names(title: &str) -> (String, String, i64) {
@@ -886,7 +843,7 @@ pub fn parse_names(title: &str) -> (String, String, i64) {
         if let Some(m) = re.captures(title) {
             return (
                 m[1].trim().to_string(),
-                clean_original(&m[2]),
+                m[2].trim().to_string(),
                 atoi(m[3].trim()),
             );
         }

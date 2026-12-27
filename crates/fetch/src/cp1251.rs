@@ -6,6 +6,20 @@ pub fn decode_cp1251(b: &[u8]) -> String {
     b.iter().map(|&c| map(c)).collect()
 }
 
+/// Страница сайта в CP1251. Браузер отдаёт её уже в UTF-8, и Go читал такую страницу
+/// тоже как CP1251: на проде так испортились названия 148 тысяч раздач. Русский текст
+/// в CP1251 негоден как UTF-8, поэтому спутать их нельзя.
+pub fn decode_cp1251_page(b: &[u8]) -> String {
+    let text = String::from_utf8_lossy(b);
+    let broken = text.matches(char::REPLACEMENT_CHARACTER).count();
+    // Сайты режут строки по байтам: оборванная буква ещё не делает страницу CP1251.
+    // А в тексте CP1251 пары байтов, годные как UTF-8, почти не встречаются.
+    if text.chars().filter(|c| !c.is_ascii()).count() > 2 * broken {
+        return text.into_owned();
+    }
+    decode_cp1251(b)
+}
+
 fn map(c: u8) -> char {
     match c {
         0..=0x7F => c as char,
@@ -83,5 +97,17 @@ mod tests {
             super::decode_cp1251(b"\xcc\xe0\xf2\xf0\xe8\xf6\xe0 \x93x\x94 \xb9\x98"),
             "Матрица \"x\" №\u{98}"
         );
+    }
+
+    #[test]
+    fn a_page_in_utf8_stays_as_is() {
+        let page = super::decode_cp1251_page;
+        assert_eq!(page("Матрица №1".as_bytes()), "Матрица №1");
+        assert_eq!(page(b"\xcc\xe0\xf2\xf0\xe8\xf6\xe0"), "Матрица");
+        assert_eq!(page(b"Matrix"), "Matrix");
+        // Описание обрезано посреди буквы.
+        assert_eq!(page(b"\xd0\x9c\xd0\xb0\xd1"), "Ма\u{fffd}");
+        // «Рђ» в CP1251 — годная пара байтов UTF-8.
+        assert_eq!(page(b"\xd0\x90 \xcc\xe0\xf2"), "Рђ Мат");
     }
 }

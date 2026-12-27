@@ -19,6 +19,9 @@ use ulov_fetch::{Fetcher, FlareBackend};
 use ulov_filedb::Db;
 use ulov_filedb::gourl::parse_query;
 
+#[path = "support/names.rs"]
+mod names;
+
 static REAL_PAGER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/page/[0-9]+/").unwrap());
 static DETAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/(serial-hd|hd|rufilm|anime)/([0-9]+)-([^/]+)\.html$").unwrap());
@@ -56,7 +59,9 @@ fn fixture(name: &str) -> String {
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/ultradox.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    names::translate("ultradox", &mut golden);
+    golden
 }
 
 fn golden_zone() -> TimeZone {

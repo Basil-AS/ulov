@@ -40,6 +40,11 @@ impl GoTime {
         }
     }
 
+    /// Секунды от 1970-01-01.
+    pub fn unix_seconds(self) -> i64 {
+        self.secs
+    }
+
     /// Наносекунды от 1970-01-01.
     pub fn unix_nanos(self) -> i128 {
         i128::from(self.secs) * 1_000_000_000 + i128::from(self.nanos)

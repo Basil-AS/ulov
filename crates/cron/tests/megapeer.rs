@@ -21,6 +21,11 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/names.rs"]
+mod names;
+#[path = "support/utf8.rs"]
+mod utf8;
+
 fn fixture(name: &str, host: &str) -> Option<Vec<u8>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/megapeer")
@@ -38,7 +43,9 @@ fn fixture(name: &str, host: &str) -> Option<Vec<u8>> {
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/megapeer.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    names::translate("megapeer", &mut golden);
+    golden
 }
 
 struct NoFlare;
@@ -219,9 +226,17 @@ async fn handle(State(site): State<Shared>, uri: Uri, headers: HeaderMap) -> Res
 }
 
 async fn serve_site(site: Shared) -> String {
-    let app = axum::Router::new()
+    serve(site, false).await
+}
+
+/// `in_utf8` — тот же сайт, но не в CP1251.
+async fn serve(site: Shared, in_utf8: bool) -> String {
+    let mut app = axum::Router::new()
         .fallback(handle)
         .with_state(site.clone());
+    if in_utf8 {
+        app = app.layer(axum::middleware::map_response(utf8::utf8));
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -561,4 +576,25 @@ async fn pauses_cycle_before_every_attempt() {
         secs(cron.ctx().take_skipped_pauses()),
         [30, 60, 90, 30, 60, 90, 30, 60, 90, 30, 60]
     );
+}
+
+/// Сайт в UTF-8 читается так же, а не превращается в «РњР°С‚СЂРёС†Р°».
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_in_utf8_is_read_the_same() {
+    let mut got = Vec::new();
+    for in_utf8 in [false, true] {
+        let site: Shared = Arc::new(Mutex::new(Site {
+            phase: "normal",
+            ..Site::default()
+        }));
+        let host = serve(site, in_utf8).await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(&host);
+        let db = Arc::new(Db::new(cfg.clone(), root.path()));
+        let (cron, _) = setup(cfg, &db, root.path());
+        let r = reply(&cron, "").await;
+        got.push((r["added"].clone(), utf8::titles(&db)));
+    }
+    assert!(got[0].1.len() > 10, "{got:?}");
+    assert_eq!(got[0], got[1]);
 }

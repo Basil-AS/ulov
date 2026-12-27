@@ -31,7 +31,7 @@ use crate::value::{self, Bucket};
 use crate::{backup, gotime, keys, lock, read, write};
 
 /// Потоки записи бакетов на диск и меньше скольких бакетов потоку не дают.
-const FLUSH_THREADS: usize = 16;
+pub(crate) const FLUSH_THREADS: usize = 16;
 const FLUSH_PART: usize = 16;
 /// Число замков на ключи. Ключ попадает в замок по хэшу FNV-1a, как в Go.
 const KEY_SHARDS: usize = 256;

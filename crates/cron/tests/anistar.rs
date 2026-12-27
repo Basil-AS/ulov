@@ -19,6 +19,8 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/names.rs"]
+mod names;
 #[path = "support/voices.rs"]
 mod voices;
 
@@ -41,7 +43,9 @@ fn fixture(name: &str, host: &str) -> Option<Vec<u8>> {
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/anistar.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    names::translate("anistar", &mut golden);
+    golden
 }
 
 struct NoFlare;
@@ -542,4 +546,31 @@ async fn delays_like_go() {
             "/dorams/",
         ]
     );
+}
+
+/// Сайт перешёл с CP1251 на UTF-8: у Go имена стали «РњРѕРЅСЃС‚СЂ».
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_in_utf8_is_read_too() {
+    async fn site(uri: Uri) -> Response {
+        let body = match uri.path() {
+            "/anime/" => r#"<a href="/77-x.html">x</a>"#,
+            "/77-x.html" => {
+                r#"<h1>Монстр / Monster</h1><div id="torrent_7_info" class="torrent"></div>"#
+            }
+            "/engine/gettorrent.php" => return torrent("7", StatusCode::OK),
+            _ => "",
+        };
+        html(StatusCode::OK, body.into())
+    }
+    let app = axum::Router::new().fallback(site);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&host);
+    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let cron = setup(cfg, &db, root.path());
+    assert_eq!(reply(&cron, "limit_page=1").await["added"], 1);
+    let keys: Vec<String> = db.master_entries().into_keys().collect();
+    assert_eq!(keys, [name_to_hash("Монстр", "Monster")]);
 }

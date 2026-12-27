@@ -24,6 +24,9 @@ use ulov_filedb::Db;
 use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 
+#[path = "support/names.rs"]
+mod names;
+
 /// Раздел → замена `@` в синтетических строках.
 const SYNTHETIC: [(&str, &str); 5] = [
     ("16", "1"),
@@ -85,7 +88,9 @@ fn fixture(name: &str) -> String {
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/toloka.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    names::translate("toloka", &mut golden);
+    golden
 }
 
 fn golden_zone() -> TimeZone {

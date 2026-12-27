@@ -115,6 +115,20 @@ fn parse_listing_reads_the_capture() {
         format!("{year}-08-26T21:00:00Z")
     );
     assert!(rows.iter().any(|r| r.title.ends_with(" [720p]")));
+
+    // Сезон в имени — отличие от Go: из имён строится ключ бакета.
+    for (title, want) in [
+        ("Chucky Season 2 / Чаки 2 сезон", ("Чаки", "Chucky")),
+        ("Ranma 1/2 / Ранма 1/2", ("Ранма 1/2", "Ranma 1/2")),
+    ] {
+        let body = fixture("listing_anime_anon.html").replacen(
+            "Katainaka no Ossan, Kensei ni Naru II / Старик из деревни становится Святым мечом 2",
+            title,
+            1,
+        );
+        let first = &listing(&body, 1)[0];
+        assert_eq!((&*first.name, &*first.original), want, "{title}");
+    }
 }
 
 #[test]

@@ -25,7 +25,7 @@ use regex::Regex;
 use ulov_config::TrackerSettings;
 use ulov_fetch::{FetchOptions, FetchResult};
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::{Bucket, merge_torrent, name_to_hash};
+use ulov_filedb::{Bucket, merge_torrent, name_to_hash, names};
 
 use crate::goregex::re;
 use crate::lostfilm::torrent_bytes_to_size_name;
@@ -544,9 +544,13 @@ pub fn parse_release(html: &str, id: &str) -> Option<Release> {
         }
     }
     let original = capture_text(&ORIGINAL, html);
+    let season = number(m.get(2));
+    // Из имён строится ключ бакета: «Тьма (2026)» — это «Тьма».
+    let kind = if season > 0 { "serial" } else { "movie" };
+    let (name, original) = names::clean("", &name, first_non_empty(&[&original, &name]), &[kind]);
     Some(Release {
-        original: first_non_empty(&[&original, &name]).to_string(),
-        season: number(m.get(2)),
+        original,
+        season,
         year: number(m.get(3)),
         name,
         episodes,

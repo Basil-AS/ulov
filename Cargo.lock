@@ -2446,6 +2446,7 @@ name = "ulov-filedb"
 version = "1.0.3"
 dependencies = [
  "flate2",
+ "htmlize",
  "jiff",
  "md-5",
  "regex",

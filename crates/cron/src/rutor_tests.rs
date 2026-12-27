@@ -111,7 +111,7 @@ fn page_fields_are_unescaped_once_and_whitespace_is_go_like() {
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
     assert_eq!(row["title"], "Tom &amp; Jerry / Tom &amp; Jerry (1940)");
-    assert_eq!(row["name"], "Tom &amp; Jerry");
+    assert_eq!(row["name"], "Tom & Jerry");
     assert_eq!(row["sizeName"], "1 GB");
     assert_eq!(
         row["magnet"],

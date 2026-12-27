@@ -192,6 +192,11 @@ async fn run() -> Result<(), String> {
         DATA_DIR.into(),
         stop_rx.clone(),
     ));
+    let tidy = tokio::spawn(ulov_server::tidycron::run_tidy_cron(
+        db.clone(),
+        DATA_DIR.into(),
+        stop_rx.clone(),
+    ));
     let stats = tokio::spawn(ulov_server::stats::run_stats_loop(
         server.clone(),
         stop_rx.clone(),
@@ -256,6 +261,7 @@ async fn run() -> Result<(), String> {
         let _ = jobs.await;
         let _ = stats.await;
         let _ = analysis.await;
+        let _ = tidy.await;
         server.wait_background().await;
     };
     if tokio::time::timeout(SHUTDOWN_GRACE, background)

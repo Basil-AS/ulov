@@ -17,7 +17,7 @@ use jiff::tz::TimeZone;
 use regex::Regex;
 use serde_json::Value;
 use ulov_config::TrackerSettings;
-use ulov_fetch::{FetchOptions, decode_cp1251};
+use ulov_fetch::{FetchOptions, decode_cp1251_page};
 use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::{
     BucketError, Draft, Torrent, as_string, find_by_tracker_id, gostr, merge_torrent, name_to_hash,
@@ -303,7 +303,7 @@ impl Parser {
                     continue;
                 }
             };
-            let body = decode_cp1251(&r.body);
+            let body = decode_cp1251_page(&r.body);
             let has_marker = body.contains(VALID_MARKER);
             if (200..300).contains(&r.status) && has_marker {
                 return body;
@@ -466,7 +466,7 @@ impl Parser {
         if !(200..300).contains(&r.status) {
             return Err(format!("magnet page status={} for {url}", r.status));
         }
-        let body = decode_cp1251(&r.body);
+        let body = decode_cp1251_page(&r.body);
         MAGNET
             .captures(&body)
             .map(|m| html_unescape(&m[1]))

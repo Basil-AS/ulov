@@ -21,7 +21,7 @@ use jiff::tz::TimeZone;
 use regex::Regex;
 use serde_json::{Value, json};
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::{Torrent, search_name};
+use ulov_filedb::{Torrent, names, search_name};
 
 use crate::cycle::{self, Cycle, Task, Tasks};
 use crate::goregex::re;
@@ -631,5 +631,6 @@ pub fn build_torrent(
     put("name", name.into());
     put("originalname", original.into());
     put("relased", year.into());
+    names::clean_record(&mut t);
     Some(t)
 }

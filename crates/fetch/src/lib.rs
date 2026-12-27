@@ -27,7 +27,7 @@ pub use chromepin::{ChromePin, sweep_dead_downloads};
 pub use client::FetchResult;
 pub use cloak::CloakBrowser;
 pub use cookies::{caller_has_clearance, cookie_names, merge_cookies, strip_cf_managed};
-pub use cp1251::decode_cp1251;
+pub use cp1251::{decode_cp1251, decode_cp1251_page};
 pub use error::{FetchError, go_duration};
 pub use fetcher::{
     BrowserLogin, FetchOptions, Fetcher, SHARED_SESSION, extract_domain, is_cloudflare_challenge,

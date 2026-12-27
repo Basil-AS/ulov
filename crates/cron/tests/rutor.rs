@@ -20,6 +20,8 @@ use ulov_fetch::{Fetcher, FlareBackend};
 use ulov_filedb::Db;
 use ulov_filedb::gourl::parse_query;
 
+#[path = "support/names.rs"]
+mod names;
 #[path = "support/voices.rs"]
 mod voices;
 
@@ -37,7 +39,9 @@ fn fixture(name: &str) -> String {
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/rutor.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    names::translate("rutor", &mut golden);
+    golden
 }
 
 fn golden_zone() -> TimeZone {

@@ -20,6 +20,9 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::{parse_query, query_escape};
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/names.rs"]
+mod names;
+
 /// Ответы, текст ошибки которых — от HTTP-клиента Go.
 const FOREIGN_ERRORS: [&str; 1] = ["refused"];
 /// Ответы с ошибкой разбора JSON: текст у Go свой (`encoding/json`), здесь —
@@ -58,7 +61,9 @@ fn fixture(name: &str, host: &str) -> Option<Vec<u8>> {
 
 fn golden() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/knaben.json");
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    let mut golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    names::translate("knaben", &mut golden);
+    golden
 }
 
 struct NoFlare;
@@ -617,4 +622,73 @@ async fn delays_like_go() {
             "{delay}"
         );
     }
+}
+
+/// Раздачу, которую записал парсер самого трекера, поисковик не переписывает:
+/// адрес у них общий, а имена и название — разные.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_of_the_tracker_itself_is_left_alone() {
+    async fn site(uri: Uri) -> Response {
+        assert_eq!(uri.path(), "/v1");
+        let hits: Vec<String> = ["own", "ours", "nobody", "new"]
+            .iter()
+            .map(|id| {
+                format!(
+                    r#"{{"title":"Same Name","details":"https://site.example/{id}","seeders":9,"magnetUrl":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"}}"#
+                )
+            })
+            .collect();
+        (
+            [(header::CONTENT_TYPE, "application/json")],
+            format!(r#"{{"hits":[{}]}}"#, hits.join(",")),
+        )
+            .into_response()
+    }
+    let app = axum::Router::new().fallback(site);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&host);
+    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let key = ulov_filedb::name_to_hash("Same Name", "Same Name");
+    let row = |id: &str, tracker: &str| {
+        let url = format!("https://site.example/{id}");
+        let row = json!({
+            "url": url, "trackerName": tracker, "title": "Same Name [old]", "sid": 1,
+            "name": "Same Name", "originalname": "Same Name", "types": ["movie"],
+            "magnet": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "createTime": "2020-01-01T00:00:00Z", "updateTime": "2020-01-01T00:00:00Z",
+        });
+        (url, Some(Arc::new(row.as_object().unwrap().clone())))
+    };
+    let old = [
+        row("own", "rutracker"),
+        row("ours", "knaben"),
+        row("nobody", ""),
+    ];
+    db.save_bucket(&key, old.into(), GoTime::now());
+    let cron = setup(cfg, &db, root.path());
+    let r = reply(&cron, Args::default()).await;
+    assert_eq!(
+        (&r["added"], &r["updated"], &r["skipped"]),
+        (&json!(1), &json!(2), &json!(1)),
+        "{r}"
+    );
+    let got: Vec<_> = db
+        .open_read(&key)
+        .unwrap()
+        .values()
+        .map(|t| {
+            let t = t.as_ref().unwrap();
+            (t["trackerName"].clone(), t["sid"].clone())
+        })
+        .collect();
+    let want = [
+        ("knaben", 9),
+        ("knaben", 9),
+        ("knaben", 9),
+        ("rutracker", 1),
+    ];
+    assert_eq!(got, want.map(|(t, s)| (json!(t), json!(s))));
 }

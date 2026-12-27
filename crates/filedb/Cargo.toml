@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 flate2 = "1.1.11"
+htmlize = { version = "1", features = ["unescape"] }
 ulov-config = { path = "../config" }
 jiff = "1.1.1"
 md-5 = "0.11.0"

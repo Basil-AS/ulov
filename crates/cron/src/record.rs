@@ -1,7 +1,7 @@
 //! Запись раздачи от парсера — `filedb.TorrentRecord` и его `ToMap`.
 
 use serde_json::Value;
-use ulov_filedb::Torrent;
+use ulov_filedb::{Torrent, names};
 
 /// Поля записи. В `ToMap` попадают только непустые и ненулевые.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,7 +30,8 @@ pub struct TorrentRecord {
 }
 
 impl TorrentRecord {
-    /// `ToMap`.
+    /// `ToMap`, но с чистыми именами ([`names`]) — отличие от Go: из них строится
+    /// ключ бакета, и берите их из готовой записи.
     pub fn to_map(&self) -> Torrent {
         let mut m = Torrent::new();
         let mut s = |k: &str, v: &str| {
@@ -66,6 +67,7 @@ impl TorrentRecord {
         if !self.types.is_empty() {
             m.insert("types".into(), Value::from(self.types.clone()));
         }
+        names::clean_record(&mut m);
         m
     }
 }
@@ -90,5 +92,20 @@ mod tests {
             json!({"trackerName": "t", "types": ["movie"], "pir": 3, "quality": 1080})
         );
         assert!(TorrentRecord::default().to_map().is_empty());
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        let r = TorrentRecord {
+            name: "Чаки [1 сезон]".into(),
+            original_name: "Chucky [S01]".into(),
+            search_name: "чаки1сезон".into(),
+            search_orig: "chuckys01".into(),
+            ..TorrentRecord::default()
+        };
+        assert_eq!(
+            Value::Object(r.to_map()),
+            json!({"name": "Чаки", "originalname": "Chucky", "_sn": "чаки", "_so": "chucky"})
+        );
     }
 }
