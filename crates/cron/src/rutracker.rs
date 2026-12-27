@@ -198,7 +198,7 @@ fn task_zone(local: &TimeZone) -> TimeZone {
 pub enum PageError {
     /// `errCFChallenge`.
     Challenge,
-    /// `core.ErrFlareCooldown`: отказ этого процесса, а не страницы.
+    /// `core.ErrFlareCooldown` или сбой сети: виновата не страница.
     Cooldown(String),
     Other(CronError),
 }
@@ -713,6 +713,11 @@ impl Parser {
                         "rutracker: fetch err elapsed={elapsed:?} attempt={} url={url} err={e}",
                         attempt + 1
                     );
+                    // `Fetcher` уже повторил запрос сам. Остальные попытки — ещё
+                    // полторы минуты таймаутов на каждую страницу.
+                    if self.ctx.fetcher.network_down(url) {
+                        return Err(PageError::Cooldown(format!("rutracker: {e}")));
+                    }
                     if last {
                         return Err(PageError::Other(CronError::new(e.to_string())));
                     }

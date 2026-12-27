@@ -55,6 +55,13 @@ const DOMAIN_LOCK_TTL: Duration = Duration::from_secs(2 * 3600);
 /// Пересоздавать службу браузера не чаще раза в 5 минут.
 const RECYCLE_INTERVAL: Duration = Duration::from_secs(300);
 const NON_CF_BLOCK_WINDOW: Duration = Duration::from_secs(3600);
+/// Пауза перед повтором запроса, который не дошёл до сайта.
+const NETWORK_RETRY_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 2000 });
+/// После неудачного повтора домен 3 минуты повторов не получает: у каждой
+/// страницы сайта, который лежит, это был бы ещё один таймаут.
+const NETWORK_DOWN_WINDOW: Duration = FAIL_COOLDOWN;
+/// Сколько помнить, что сайт отвечает обычному клиенту.
+const ANSWER_TTL: Duration = PROBE_TTL;
 /// Сколько браузерных операций идёт одновременно.
 const MAX_SOLVES: usize = 2;
 
@@ -89,6 +96,9 @@ struct State {
     replay_probe: HashMap<String, Instant>,
     last_challenge: HashMap<String, Instant>,
     non_cf_seen: HashMap<String, Instant>,
+    /// Последний ответ сайта обычному клиенту, любой, и челлендж тоже.
+    last_answer: HashMap<String, Instant>,
+    network_down: HashMap<String, Instant>,
 }
 
 struct DomainLock {
@@ -462,6 +472,12 @@ impl Fetcher {
         self.cooldown_remaining(&extract_domain(raw_url))
     }
 
+    /// Сайт только что не ответил и на повтор: дело в нём или в сети, и
+    /// следующая попытка сейчас тоже не удастся.
+    pub fn network_down(&self, raw_url: &str) -> bool {
+        self.is_network_down(&extract_domain(raw_url))
+    }
+
     /// `fetchViaFlare`:
     /// 1. есть сессия браузера — повторить её куки обычным клиентом;
     /// 2. сессии нет и челлендж давно не видели — пробный обычный запрос
@@ -469,6 +485,10 @@ impl Fetcher {
     /// 3. браузер открывает страницу; его ответ и есть результат, если он на
     ///    той странице, что просили;
     /// 4. иначе — повтор с новыми куками, а при отказе — ответ браузера.
+    ///
+    /// Отличие от Go: обычный запрос не дошёл до сайта, который нашему клиенту
+    /// отвечает (таймаут, обрыв), — ещё одна попытка, затем ошибка, без
+    /// браузера. Go открывает браузер, а сеть у него та же самая.
     async fn fetch_via_flare(
         &self,
         raw_url: &str,
@@ -488,8 +508,13 @@ impl Fetcher {
                 force_render = true;
             } else {
                 let res = self
-                    .fetch_with_cookies(raw_url, cookie, &sess, extra, profile)
+                    .retry_network_error(&domain, || {
+                        self.fetch_with_cookies(raw_url, cookie, &sess, extra, profile)
+                    })
                     .await;
+                if res.is_err() && self.answers_us(&domain) {
+                    return res;
+                }
                 if let Ok(r) = &res
                     && r.status != 403
                     && !is_cloudflare_challenge(&r.body)
@@ -551,26 +576,30 @@ impl Fetcher {
                 }
                 force_render = true;
             }
-        } else if !self.recent_challenge_seen(&domain)
-            && let Ok(probe) = self
-                .clients
-                .send(
-                    "GET",
-                    raw_url,
-                    cookie,
-                    DEFAULT_USER_AGENT,
-                    "",
-                    None,
-                    extra,
-                    profile,
-                )
-                .await
-        {
-            if probe.status != 403 && !is_cloudflare_challenge(&probe.body) {
-                self.clear_challenge_seen(&domain);
-                return Ok(probe);
+        } else if !self.recent_challenge_seen(&domain) {
+            let probe = self
+                .retry_network_error(&domain, || {
+                    self.clients.send(
+                        "GET",
+                        raw_url,
+                        cookie,
+                        DEFAULT_USER_AGENT,
+                        "",
+                        None,
+                        extra,
+                        profile,
+                    )
+                })
+                .await;
+            match probe {
+                Ok(p) if p.status != 403 && !is_cloudflare_challenge(&p.body) => {
+                    self.clear_challenge_seen(&domain);
+                    return Ok(p);
+                }
+                Ok(_) => self.mark_challenge_seen(&domain),
+                Err(e) if self.answers_us(&domain) => return Err(e),
+                Err(_) => {}
             }
-            self.mark_challenge_seen(&domain);
         }
 
         let (sess, direct) = match self
@@ -607,6 +636,38 @@ impl Fetcher {
             Some(d) => Ok(d),
             None => res,
         }
+    }
+
+    /// Обычный запрос, а если он не дошёл до сайта — ещё один. Без повтора —
+    /// сайт, который нашему клиенту не отвечал (там решает браузер), и тот,
+    /// что не ответил на повтор только что.
+    async fn retry_network_error<F>(
+        &self,
+        domain: &str,
+        send: impl Fn() -> F,
+    ) -> Result<FetchResult, FetchError>
+    where
+        F: Future<Output = Result<FetchResult, FetchError>>,
+    {
+        let mut res = send().await;
+        if let Err(e) = &res
+            && self.answers_us(domain)
+            && !self.is_network_down(domain)
+        {
+            tracing::info!("fetcher: {domain} did not answer ({e}) — trying once more");
+            tokio::time::sleep(NETWORK_RETRY_PAUSE).await;
+            res = send().await;
+            if let Err(e) = &res {
+                tracing::info!(
+                    "fetcher: {domain} did not answer again ({e}) — a network failure, the browser would not help"
+                );
+                self.mark_network_down(domain);
+            }
+        }
+        if res.is_ok() {
+            self.note_answer(domain);
+        }
+        res
     }
 
     /// `fetchWithCookies`: обычный запрос с куками и UA сессии браузера.
@@ -1133,6 +1194,36 @@ impl Fetcher {
         self.state.lock().unwrap().last_fail.remove(domain);
     }
 
+    /// Сайт отвечал обычному клиенту за последние 6 часов, хотя бы челленджем:
+    /// значит, соединение он нам не закрывает, и сбой — это сбой сети.
+    fn answers_us(&self, domain: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.last_answer
+            .get(domain)
+            .is_some_and(|t| elapsed(t) < ANSWER_TTL)
+    }
+
+    fn note_answer(&self, domain: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.last_answer.insert(domain.to_string(), Instant::now());
+        st.network_down.remove(domain);
+    }
+
+    fn is_network_down(&self, domain: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.network_down
+            .get(domain)
+            .is_some_and(|t| elapsed(t) < NETWORK_DOWN_WINDOW)
+    }
+
+    fn mark_network_down(&self, domain: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .network_down
+            .insert(domain.to_string(), Instant::now());
+    }
+
     /// `skipReplay`: осуждённый домен повтор пропускает, но раз в 5 минут один
     /// запрос проверяет, не заработал ли он снова.
     pub(crate) fn skip_replay(&self, domain: &str) -> bool {
@@ -1355,6 +1446,8 @@ impl Fetcher {
             "hostile" => &mut st.replay_hostile,
             "strike" => &mut st.replay_strike,
             "probe" => &mut st.replay_probe,
+            "answer" => &mut st.last_answer,
+            "down" => &mut st.network_down,
             _ => unreachable!(),
         };
         if let Some(t) = map.get_mut(domain) {

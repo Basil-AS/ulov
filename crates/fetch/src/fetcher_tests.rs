@@ -464,6 +464,193 @@ async fn a_fresh_clearance_challenged_twice_condemns() {
     );
 }
 
+/// Пробный запрос получил челлендж: следующие страницы без сессии идут сразу
+/// в браузер, без новой пробы.
+#[tokio::test]
+async fn a_challenged_probe_is_not_repeated() {
+    let e = env();
+    let (base, seen) = server(Arc::new(|_| (403, Vec::new(), CHALLENGE.into()))).await;
+    let url = format!("{base}/x");
+    for _ in 0..2 {
+        e.flare.push(solved(&url, &[], "<html>r</html>"));
+        let res = e.f.get(&url, &flare_tracker()).await.unwrap();
+        assert_eq!(res.text(), "<html>r</html>");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(e.flare.requests().len(), 2);
+}
+
+// ------------------------------------------------------------- сбои сети
+
+/// Что сервер делает с очередным соединением.
+#[derive(Clone, Copy)]
+enum Line {
+    /// Закрыть без ответа.
+    Drop,
+    Page,
+    Challenge,
+}
+
+/// Сервер, у которого соединения рвутся по сценарию; сценарий кончился —
+/// отвечает страницей. Второе значение — сколько соединений было.
+async fn flaky_server() -> (String, Arc<Mutex<VecDeque<Line>>>, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let plan: Arc<Mutex<VecDeque<Line>>> = Arc::default();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (script, count) = (plan.clone(), hits.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            let line = script.lock().unwrap().pop_front().unwrap_or(Line::Page);
+            let _ = c.read(&mut [0; 4096]).await;
+            let (status, body) = match line {
+                Line::Drop => continue,
+                Line::Page => ("200 OK", "<html>page</html>"),
+                Line::Challenge => ("403 Forbidden", CHALLENGE),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = c.write_all(reply.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}/x"), plan, hits)
+}
+
+/// Сайт за Cloudflare, который нашему клиенту уже отвечал.
+async fn answering_site(
+    with_session: bool,
+) -> (Env, String, Arc<Mutex<VecDeque<Line>>>, Arc<AtomicUsize>) {
+    let e = env();
+    let (url, plan, hits) = flaky_server().await;
+    if with_session {
+        e.f.put_session("127.0.0.1", session("cf_clearance=S", Duration::ZERO));
+    }
+    e.f.get(&url, &flare_tracker()).await.unwrap();
+    hits.store(0, Ordering::SeqCst);
+    (e, url, plan, hits)
+}
+
+/// Один обрыв: страница берётся повтором, с сессией браузера и без неё.
+#[tokio::test]
+async fn a_dropped_request_is_sent_once_more() {
+    for with_session in [true, false] {
+        let (e, url, plan, hits) = answering_site(with_session).await;
+        plan.lock().unwrap().push_back(Line::Drop);
+        let res = e.f.get(&url, &flare_tracker()).await.unwrap();
+        assert_eq!(res.text(), "<html>page</html>");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(!e.f.network_down(&url));
+        assert!(e.flare.requests().is_empty(), "браузер не нужен");
+    }
+}
+
+/// Сайт не ответил дважды: ошибка запроса, а не браузер. Отсрочки браузера
+/// нет, сессия цела. Дальше — по одной попытке, пока сайт не ответит.
+#[tokio::test]
+async fn a_dead_site_is_an_error_without_the_browser() {
+    for with_session in [true, false] {
+        let (e, url, plan, hits) = answering_site(with_session).await;
+        plan.lock().unwrap().extend([Line::Drop; 3]);
+        let err = e.f.get(&url, &flare_tracker()).await.err().unwrap();
+        assert!(matches!(err, FetchError::Request(_)), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(e.f.network_down(&url));
+
+        assert!(e.f.get(&url, &flare_tracker()).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "сайт лежит — без повтора");
+
+        assert!(e.f.get(&url, &flare_tracker()).await.is_ok());
+        assert!(!e.f.network_down(&url), "сайт ответил");
+        plan.lock().unwrap().push_back(Line::Drop);
+        assert!(e.f.get(&url, &flare_tracker()).await.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 6, "повтор снова есть");
+
+        assert!(e.flare.requests().is_empty());
+        assert_eq!(e.flare.recycles.load(Ordering::SeqCst), 0);
+        assert!(e.f.flare_cooldown(&url).is_none());
+        assert_eq!(e.f.peek_flare_cookies(&url).is_some(), with_session);
+    }
+}
+
+/// Через 3 минуты сайт, который лежал, снова получает повтор.
+#[tokio::test]
+async fn a_dead_site_gets_the_second_try_back() {
+    let (e, url, plan, hits) = answering_site(true).await;
+    plan.lock().unwrap().extend([Line::Drop; 3]);
+    assert!(e.f.get(&url, &flare_tracker()).await.is_err());
+    e.f.age_state("127.0.0.1", "down", Duration::from_secs(181));
+    assert!(!e.f.network_down(&url));
+    assert!(e.f.get(&url, &flare_tracker()).await.is_ok());
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+}
+
+/// Повтор дошёл и получил челлендж: дальше, как обычно, браузер.
+#[tokio::test]
+async fn a_challenge_on_the_second_try_goes_to_the_browser() {
+    for with_session in [true, false] {
+        let (e, url, plan, _) = answering_site(with_session).await;
+        plan.lock().unwrap().extend([Line::Drop, Line::Challenge]);
+        e.flare
+            .push(solved(&url, &[("cf_clearance", "N")], "<html>r</html>"));
+        let res = e.f.get(&url, &flare_tracker()).await.unwrap();
+        assert_eq!(res.text(), "<html>r</html>");
+        assert!(!e.f.network_down(&url));
+    }
+}
+
+/// Челлендж — тоже ответ: сайт с нами соединяется, и обрыв после него — сеть.
+#[tokio::test]
+async fn a_challenge_counts_as_an_answer() {
+    let e = env();
+    let (url, plan, hits) = flaky_server().await;
+    plan.lock()
+        .unwrap()
+        .extend([Line::Challenge, Line::Drop, Line::Drop]);
+    e.flare
+        .push(solved(&url, &[("cf_clearance", "N")], "<html>r</html>"));
+    assert!(e.f.get(&url, &flare_tracker()).await.is_ok());
+    assert!(e.f.get(&url, &flare_tracker()).await.is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(e.flare.requests().len(), 1);
+}
+
+/// Сайт нашему клиенту не отвечал никогда или давно: соединение может рвать
+/// он сам, и страницу, как в Go, открывает браузер — сразу, без повтора.
+#[tokio::test]
+async fn a_site_that_never_answered_goes_to_the_browser() {
+    for (with_session, wait) in [(true, RENDER_WAIT), (false, SOLVE_WAIT)] {
+        for forgotten in [true, false] {
+            let (e, url, plan, hits) = if forgotten {
+                let site = answering_site(with_session).await;
+                site.0
+                    .f
+                    .age_state("127.0.0.1", "answer", Duration::from_secs(6 * 3600 + 1));
+                site
+            } else {
+                let e = env();
+                if with_session {
+                    e.f.put_session("127.0.0.1", session("cf_clearance=S", Duration::ZERO));
+                }
+                let (url, plan, hits) = flaky_server().await;
+                (e, url, plan, hits)
+            };
+            plan.lock().unwrap().push_back(Line::Drop);
+            e.flare
+                .push(solved(&url, &[("cf_clearance", "N")], "<html>r</html>"));
+            let res = e.f.get(&url, &flare_tracker()).await.unwrap();
+            assert_eq!(res.text(), "<html>r</html>");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(e.flare.requests()[0].wait_in_seconds, wait);
+            assert!(!e.f.network_down(&url));
+        }
+    }
+}
+
 // -------------------------------------------------------- куки вызывающего
 
 /// `TestSessionClearanceIsStillTriedFirst`, `TestRetryUsesTheCallerCookieAlone`.

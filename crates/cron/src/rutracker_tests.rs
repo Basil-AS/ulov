@@ -892,6 +892,49 @@ async fn a_browser_cooldown_does_not_spend_the_page_budget() {
     assert_eq!(fail_count(&p), 1);
 }
 
+/// Сайт за Cloudflare перестал отвечать: `Fetcher` повторил запрос один раз,
+/// остальных попыток нет, и бюджет страницы цел.
+#[tokio::test]
+async fn a_network_failure_does_not_spend_the_page_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = listener.accept().await.unwrap();
+            let _ = c.read(&mut [0; 4096]).await;
+            // Отвечает только первому.
+            if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let _ = c
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        }
+    });
+    let flare = FakeFlare::failing();
+    let (_d, ctx) = ctx_with(&host, "someone", flare.clone());
+    let mut cfg = (*ctx.config()).clone();
+    cfg.trackers.rutracker.fetch_mode = "flaresolverr".into();
+    ctx.fetcher.update_config(cfg.clone());
+    ctx.set_config(cfg.clone());
+    plant(
+        &ctx,
+        r#"{"549":[{"updateTime":"0001-01-01T00:00:00","page":0}]}"#,
+    );
+    let first = ctx.fetcher.get(&host, &cfg.trackers.rutracker).await;
+    assert_eq!(first.unwrap().body, b"ok");
+    let p = Parser::new(ctx);
+    assert!(p.accept_login_cookies("bb_session=ok", ""));
+    assert_eq!(p.parse_all_task(false).await.unwrap(), "ok");
+    assert_eq!(fail_count(&p), 0);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert!(flare.requests.lock().unwrap().is_empty(), "без браузера");
+}
+
 #[tokio::test]
 async fn parselatest_defaults_to_five_pages() {
     let stub = Arc::new(Mutex::new(Stub::default()));
