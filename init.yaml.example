@@ -173,13 +173,15 @@ syncsport: true
 # Enable spider mode (only url/sid/pir, lighter payload)
 syncspidr: true
 
-# Sync only these trackers from the remote (empty list = sync all)
+# Use only these trackers: sync takes nothing else from the remote, and search
+# shows nothing else, even releases saved by your own parsers (empty list = all)
 synctrackers: []
 #  - "Rutor"
 #  - "Kinozal"
 #  - "NNMClub"
 
-# Never sync these trackers even if listed on the remote
+# Hide these trackers: their releases are not shown in search and not given to
+# other servers
 disable_trackers: []
 #  - "Mazepa"
 

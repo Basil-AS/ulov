@@ -15,9 +15,13 @@
 //!   карта разделов. Обрезка задач за пейджером — только если корень
 //!   оказался каталогом (`dle_root`).
 //!
-//! Отличие от Go: форма входа уходит через общий [`ulov_fetch::Fetcher`]
-//! (отпечаток Chrome, прокси трекера), а не отдельным `http.Client` с
-//! отпечатком Go.
+//! Отличия от Go:
+//! - Форма входа уходит через общий [`ulov_fetch::Fetcher`] (отпечаток Chrome,
+//!   прокси трекера), а не отдельным `http.Client` с отпечатком Go.
+//! - Сезон и серии в оригинальное имя не попадают ([`clean_original`]). У Go
+//!   раздача с каждой новой серией записывалась заново, под новым именем.
+//!   Прежние записи переносит первый же прогон ([`Parser::rename_old_records`]).
+//! - Раздача, у которой сменился адрес, на прежнем не остаётся.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -29,7 +33,9 @@ use regex::Regex;
 use ulov_config::TrackerSettings;
 use ulov_fetch::{FetchOptions, cookie_names, domain_from_host};
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::{Draft, Torrent, gostr, gourl, merge_torrent, name_to_hash, search_name};
+use ulov_filedb::{
+    Draft, RenameRule, Torrent, gostr, gourl, merge_torrent, name_to_hash, search_name,
+};
 
 use crate::cycle::{self, Cycle, Task};
 use crate::goregex::re;
@@ -72,6 +78,12 @@ static MOVIE_SHORT: LazyLock<Regex> =
     LazyLock::new(|| re(r"^([^/\(]+) / ([^/\(]+) \(([0-9]{4})\)"));
 static SERIAL_SEASON: LazyLock<Regex> = LazyLock::new(|| re(r"\[S\d+\]"));
 static SERIAL_EPISODE: LazyLock<Regex> = LazyLock::new(|| re(r"\[\d+[xх]\d+"));
+/// Сезон и серии в квадратных скобках: `[S01]`, `[S01-02]`, `[01x01-09 из 10]`,
+/// `[01-02х01-18 из 20]`; `x` — и латиницей, и кириллицей.
+static EPISODES: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\s*\[(?:S\d+(?:-S?\d+)?|\d+(?:-\d+)?[xх]\d+[^\]]*)\]"));
+/// Они же в ключе бакета, где остаются только буквы и цифры.
+static EPISODES_IN_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"s\d|\d[xх]\d"));
 static CLEAN_SPACE: LazyLock<Regex> = LazyLock::new(|| re(r"[\t\r\n\x{00A0} ]+"));
 static BAD_ANIME_MARKER: LazyLock<Regex> = LazyLock::new(|| re(r">Аниме</a>"));
 static MULT_MARKER: LazyLock<Regex> = LazyLock::new(|| re(r">Мульт|>мульт"));
@@ -93,6 +105,8 @@ pub struct Parser {
     latest: AtomicBool,
     tasks: Mutex<Vec<Task>>,
     session: Mutex<Session>,
+    /// Записи с сериями в имени уже перенесены ([`Parser::rename_old_records`]).
+    renamed: tokio::sync::OnceCell<()>,
     /// Домен сохранённой сессии — от хоста при запуске, как в Go.
     domain: String,
 }
@@ -114,6 +128,7 @@ impl Parser {
                 cookie: saved,
                 last_attempt: None,
             }),
+            renamed: tokio::sync::OnceCell::new(),
             domain,
         }
     }
@@ -407,10 +422,34 @@ impl Parser {
         Ok(html_unescape(&match_decode(&MAGNET, &body)))
     }
 
+    /// Переносит записи, в оригинальном имени которых сезон и серии, под верное
+    /// имя. Раз за время работы: новые такие записи может принести только `/sync`.
+    async fn rename_old_records(&self) {
+        let db = self.ctx.db.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            db.rename_originals(&RenameRule {
+                tracker: TRACKER,
+                key: &EPISODES_IN_KEY,
+                original: clean_original,
+                id: item_id,
+            })
+        });
+        match done.await {
+            Ok(r) if r.records > 0 => tracing::info!(
+                "selezen: {} records had episodes in the original title: moved, {} outdated copies removed",
+                r.records,
+                r.outdated
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("selezen: renaming old records: {e}"),
+        }
+    }
+
     /// `saveTorrents`: строки страницы в базу. Запись того же номера под
     /// другим адресом отдаёт свой magnet; иначе он качается со страницы
     /// раздачи.
     async fn save(&self, cookie: &str, torrents: Vec<Torrent>) -> Result<Saved, CronError> {
+        self.renamed.get_or_init(|| self.rename_old_records()).await;
         let cfg = self.ctx.config();
         let plog = ParserLog::new(
             TRACKER,
@@ -446,19 +485,15 @@ impl Parser {
             // Где лежит прежняя запись: под тем же адресом или под другим с
             // тем же номером.
             let bucket = &buckets[&key];
-            let mut found: Option<(String, Option<Arc<Torrent>>)> =
-                bucket.get(&url).map(|t| (url.clone(), t.clone()));
-            if found.is_none() {
-                let id = item_id(&url);
-                if !id.is_empty()
-                    && let Some((old_url, old)) = bucket.iter().find(|(u, _)| item_id(u) == id)
-                {
-                    let magnet = old.as_ref().map(|t| as_string(t.get("magnet")));
-                    if let Some(m) = magnet.filter(|m| !m.trim().is_empty()) {
-                        incoming.insert("magnet".into(), m.into());
-                    }
-                    found = Some((old_url.clone(), old.clone()));
+            let mut found = bucket.get(&url).cloned();
+            if found.is_none()
+                && let Some((_, old)) = bucket.iter().find(|(u, _)| same_release(u, &url))
+            {
+                let magnet = old.as_ref().map(|t| as_string(t.get("magnet")));
+                if let Some(m) = magnet.filter(|m| !m.trim().is_empty()) {
+                    incoming.insert("magnet".into(), m.into());
                 }
+                found = Some(old.clone());
             }
             if as_string(incoming.get("magnet")).trim().is_empty() {
                 let magnet = match self.fetch_magnet(cookie, &url).await {
@@ -475,14 +510,13 @@ impl Parser {
                 }
                 incoming.insert("magnet".into(), magnet.into());
             }
-            let (place, existing) = found.unwrap_or_else(|| (url.clone(), None));
-            let had_record = existing.is_some();
-            let r = merge_torrent(existing, &incoming, cfg.tracks_attempt);
+            let r = merge_torrent(found.flatten(), &incoming, cfg.tracks_attempt);
             let bucket = buckets.get_mut(&key).expect("bucket");
-            // Как в Go: прежняя запись меняется на месте, и при переносе
-            // по номеру старый и новый адрес держат одну и ту же карту.
-            if had_record && let Some(t) = &r.torrent {
-                bucket.insert(place, Some(t.clone()));
+            // У раздачи один адрес — нынешний. В Go она остаётся и под прежним, и
+            // та копия больше не обновляется.
+            bucket.retain(|u, _| !same_release(u, &url));
+            if let Some(t) = &r.torrent {
+                bucket.insert(url.clone(), Some(t.clone()));
             }
             if !r.changed {
                 n.skipped += 1;
@@ -490,7 +524,6 @@ impl Parser {
             }
             changed.insert(key, file_time(r.torrent.as_deref()));
             let title = as_string(incoming.get("title"));
-            bucket.insert(url.clone(), r.torrent);
             if r.is_new {
                 plog.added(&url, &title);
                 n.added += 1;
@@ -841,6 +874,11 @@ pub fn parse_create_time(s: &str) -> Option<GoTime> {
     (!t.is_zero()).then_some(t)
 }
 
+/// Оригинальное имя без сезона и серий в скобках. Прочие скобки остаются.
+pub fn clean_original(original: &str) -> String {
+    EPISODES.replace_all(original, "").trim().to_string()
+}
+
 /// `parseNames`: (имя, оригинал, год) из «Имя / … / Оригинал (ГГГГ)» или
 /// «Имя / Оригинал (ГГГГ)».
 pub fn parse_names(title: &str) -> (String, String, i64) {
@@ -848,7 +886,7 @@ pub fn parse_names(title: &str) -> (String, String, i64) {
         if let Some(m) = re.captures(title) {
             return (
                 m[1].trim().to_string(),
-                m[2].trim().to_string(),
+                clean_original(&m[2]),
                 atoi(m[3].trim()),
             );
         }
@@ -888,6 +926,13 @@ pub fn item_id(url: &str) -> String {
         .captures(url)
         .map(|m| m[1].trim().to_string())
         .unwrap_or_default()
+}
+
+/// Адреса с одним номером раздачи. Без номера — не одна: так выглядят и адреса
+/// других трекеров.
+fn same_release(a: &str, b: &str) -> bool {
+    let id = item_id(a);
+    !id.is_empty() && id == item_id(b)
 }
 
 /// Наибольший номер в ссылках пейджера, не меньше 1. Число, которое не

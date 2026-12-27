@@ -27,6 +27,7 @@ mod index;
 mod keys;
 mod maintenance;
 mod merge;
+mod rename;
 mod search;
 pub mod seasonfilter;
 pub mod tracks;
@@ -47,6 +48,7 @@ pub use index::TorrentInfo;
 pub use keys::{bucket_path, md5_hex, name_to_hash, search_name};
 pub use maintenance::{BucketRestoreOutcome, SnapshotCandidate, go_bucket_error, go_errno_text};
 pub use merge::{MergeResult, find_by_tracker_id, merge_torrent, torrent_id_from_url};
+pub use rename::{RenameRule, Renamed};
 pub use search::{
     IdTitles, JackettResult, QualityRow, Qualitys, SearchParams, TitleKind, TorrentsParams,
 };

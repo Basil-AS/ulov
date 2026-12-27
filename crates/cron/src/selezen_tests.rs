@@ -138,7 +138,7 @@ fn parse_page_html_reads_the_capture() {
         ("12961", 67, 53, "5.18 Gb", "serial", "2026-08-27T21:08:00Z", 2026, "Следствие ведут овечки", "The Sheep Detectives"),
         ("12959", 211, 151, "5.96 Gb", "movie", "2026-08-27T14:08:00Z", 2026, "Закулисье реальности", "Backrooms"),
         ("12957", 2446, 848, "1.84 Gb", "movie", "2026-08-26T22:08:00Z", 2025, "Мотор Сити", "Motor City"),
-        ("12956", 32, 18, "1.39 Gb", "serial", "2026-08-26T19:08:00Z", 2026, "Тед Лассо", "Ted Lasso [04x01-02 из 10]"),
+        ("12956", 32, 18, "1.39 Gb", "serial", "2026-08-26T19:08:00Z", 2026, "Тед Лассо", "Ted Lasso"),
         ("12954", 115, 98, "1.85 Gb", "serial", "2026-08-26T16:08:00Z", 2026, "Молодой Вашингтон", "Young Washington"),
         ("12953", 196, 112, "1.49 Gb", "serial", "2026-08-26T13:08:00Z", 2026, "Гейл Дотри и голливудский секс-абонемент", "Gail Daughtry and the Celebrity Sex Pass"),
         ("12951", 173, 186, "1.68 Gb", "movie", "2026-08-25T19:08:00Z", 2026, "Зловещие мертвецы: Пекло", "Evil Dead Burn"),
@@ -165,6 +165,36 @@ fn parse_page_html_reads_the_capture() {
         "Фальшивомонетчик / L'affaire Bojarski (2025) WEB-DLRip-AVC от DoMiNo & селезень | D"
     );
     assert_eq!(rows[1]["_so"], "laffairebojarski");
+    assert_eq!(rows[5]["_so"], "tedlasso");
+}
+
+/// Все виды скобок с сериями, какие нашлись на проде, и скобки, которые остаются.
+#[test]
+fn episodes_leave_the_original_title() {
+    for (title, want) in [
+        ("Turn of the Tide [01х01-07 из 07]", "Turn of the Tide"),
+        ("Nocturne [01x01 из 10]", "Nocturne"),
+        ("Dexter [02x01-07 их 10]", "Dexter"),
+        ("Show [01-02х01-18 из 20]", "Show"),
+        ("Show [1Х05]", "Show"),
+        ("One Piece [S02]", "One Piece"),
+        ("One Piece [s01-02]", "One Piece"),
+        ("One Piece [S01-S02]", "One Piece"),
+        ("Show [S01] [01x01-08 из 08]", "Show"),
+        ("[S01]", ""),
+        ("Blade Runner [Final Cut]", "Blade Runner [Final Cut]"),
+        ("Evangelion [1.0]", "Evangelion [1.0]"),
+        ("Sudoku [9 x 9]", "Sudoku [9 x 9]"),
+        ("Show 01x05", "Show 01x05"),
+        ("Show [S01", "Show [S01"),
+    ] {
+        assert_eq!(clean_original(title), want, "{title:?}");
+        // Прежний бакет такой записи найдётся по ключу.
+        if clean_original(title) != title {
+            let key = name_to_hash("Имя", title);
+            assert!(EPISODES_IN_KEY.is_match(&key), "{key}");
+        }
+    }
 }
 
 /// Даты, которые пропускает шаблон списка (`DD.MM.YYYY HH:MM`); ответы — от
@@ -196,7 +226,7 @@ fn create_times() {
 #[test]
 fn names() {
     #[rustfmt::skip]
-    let cases: [(&str, &str, &str, i64, &str); 14] = [
+    let cases: [(&str, &str, &str, i64, &str); 16] = [
         ("Давление / Pressure (2026) BDRip", "Давление", "Pressure", 2026, "Давление"),
         ("Имя / Second / Original (2020) WEB", "Имя", "Original", 2020, "Имя"),
         ("Имя / Second / Original (20201)", "", "", 0, "Имя"),
@@ -211,6 +241,8 @@ fn names() {
         ("", "", "", 0, ""),
         ("Имя / Оригинал / Третье / Четвёртое (2019)", "", "", 0, "Имя"),
         ("Имя / Original (0000)", "Имя", "Original", 0, "Имя"),
+        ("Имя / Original [S01] (2020)", "Имя", "Original", 2020, "Имя"),
+        ("Имя / Second [S01] / Original [1x05 из 8] (2020)", "Имя", "Original", 2020, "Имя"),
     ];
     for (title, name, orig, year, fallback) in cases {
         assert_eq!(
@@ -256,6 +288,27 @@ fn item_ids() {
     for (url, want) in cases {
         assert_eq!(item_id(url), want, "{url}");
     }
+}
+
+#[test]
+fn one_release_under_two_addresses() {
+    let a = "https://selezen.club/relizy-ot-selezen/12370-one-piece.html";
+    for (b, same) in [
+        (
+            "https://use.selezen.club/relizy-ot-selezen/12370-van-pis.html",
+            true,
+        ),
+        (
+            "https://selezen.club/relizy-ot-selezen/12371-one-piece.html",
+            false,
+        ),
+        ("https://korsars.pro/viewtopic.php?t=12370", false),
+    ] {
+        assert_eq!(same_release(a, b), same, "{b}");
+        assert_eq!(same_release(b, a), same, "{b}");
+    }
+    let other = "https://korsars.pro/viewtopic.php?t=1";
+    assert!(!same_release(other, "https://rutor.is/torrent/1"));
 }
 
 #[test]

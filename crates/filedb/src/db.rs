@@ -615,6 +615,14 @@ impl Db {
         read(&self.index).master.contains_key(key)
     }
 
+    /// Время бакета в индексе; нулевое — ключа нет.
+    pub(crate) fn index_time(&self, key: &str) -> GoTime {
+        read(&self.index)
+            .master
+            .get(key)
+            .map_or(gotime::ZERO, |info| info.update_time)
+    }
+
     /// Сколько ключей в индексе.
     pub fn key_count(&self) -> usize {
         read(&self.index).master.len()

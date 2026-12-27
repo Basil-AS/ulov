@@ -429,10 +429,31 @@ fn tmp_in(root: &Path, name: &str) -> PathBuf {
     d
 }
 
+/// Осознанные отличия базы от Go: сезон и серии не попадают в оригинальное имя
+/// («Ted Lasso [04x01-02 из 10]»), и раздача с новым адресом не остаётся на прежнем.
+fn as_ours(want: &mut Value) {
+    let buckets = want["buckets"].as_object_mut().unwrap();
+    let mut rows = buckets.remove("тедлассо:tedlasso04x0102из10").unwrap();
+    for row in rows.as_object_mut().unwrap().values_mut() {
+        assert_eq!(row["originalname"], "Ted Lasso [04x01-02 из 10]");
+        row["originalname"] = json!("Ted Lasso");
+        row["_so"] = json!("tedlasso");
+    }
+    assert!(buckets.insert("тедлассо:tedlasso".into(), rows).is_none());
+
+    let moved = buckets["фальшивомонетчик:laffairebojarski"]
+        .as_object_mut()
+        .unwrap();
+    assert_eq!(moved.len(), 2);
+    moved.retain(|url, row| row["url"] == *url);
+    assert_eq!(moved.len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn matches_go_parser() {
     let mut want = golden();
     voices::translate("selezen", &mut want);
+    as_ours(&mut want);
     let site = Arc::new(Mutex::new(Site {
         pager: 7,
         maint: "4",
@@ -710,6 +731,73 @@ async fn delays_between_pages() {
         let got = pages_and_pauses(log.take(), |l| [one, two, three].contains(&l));
         assert_eq!(got, want, "{op}?{query}");
     }
+}
+
+/// Записи, которые прежние версии (и Go) завели под именем с сериями, первый же
+/// прогон сводит в одну под верным именем.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_copies_are_merged_on_the_first_run() {
+    let site = Arc::new(Mutex::new(Site {
+        pager: 7,
+        maint: "4",
+        login: "ok",
+        ..Site::default()
+    }));
+    let host = serve_site(site.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::new(config(&host), root.path()));
+    let old = |host: &str, id: i64, original: &str, created: &str| {
+        let url = format!("{host}/relizy-ot-selezen/{id}-ted-lasso.html");
+        let row = json!({
+            "url": url, "trackerName": "selezen", "types": ["serial"], "name": "Тед Лассо",
+            "originalname": original, "title": format!("Тед Лассо / {original} (2026)"),
+            "magnet": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "sid": 1, "pir": 1, "createTime": created, "updateTime": created,
+        });
+        let key = ulov_filedb::name_to_hash("Тед Лассо", original);
+        let bucket = [(url, Some(Arc::new(row.as_object().unwrap().clone())))].into();
+        db.save_bucket(&key, bucket, GoTime::now());
+    };
+    // Раздача со страницы и раздача, которой на ней уже нет.
+    let (club, moved) = ("https://selezen.club", "https://use.selezen.club");
+    let (one, two) = ("Ted Lasso [04x01 из 10]", "Ted Lasso [04x01-02 из 10]");
+    old(club, 12956, one, "2026-08-20T10:08:00Z");
+    old(moved, 12956, two, "2026-08-21T10:08:00Z");
+    old(
+        club,
+        9000,
+        "Ted Lasso [03x01 из 10]",
+        "2025-08-20T10:08:00Z",
+    );
+    old(moved, 9000, "Ted Lasso [S03]", "2025-09-20T10:08:00Z");
+    let run = setup(config(&host), &db, root.path());
+    let reply = call(&run, "parse", "", &host).await;
+    assert_eq!(
+        (&reply["body"]["added"], &reply["body"]["updated"]),
+        (&json!(9), &json!(1)),
+        "{reply}"
+    );
+    let keys: Vec<String> = db
+        .master_entries()
+        .into_keys()
+        .filter(|k| k.starts_with("тедлассо"))
+        .collect();
+    assert_eq!(keys, ["тедлассо:tedlasso"]);
+    let bucket = db.open_read("тедлассо:tedlasso").unwrap();
+    let mut titles = Vec::new();
+    for (url, t) in &bucket {
+        let t = t.as_ref().unwrap();
+        assert_eq!(t["url"], json!(url));
+        assert_eq!(t["originalname"], "Ted Lasso");
+        titles.push((
+            url.split("/relizy-").next().unwrap(),
+            t["title"].as_str().unwrap(),
+        ));
+    }
+    assert_eq!(titles.len(), 2, "{titles:?}");
+    assert_eq!(titles[0].0, host);
+    assert!(titles[0].1.contains("[04x01-02 из 10]"));
+    assert_eq!(titles[1], (moved, "Тед Лассо / Ted Lasso [S03] (2026)"));
 }
 
 #[test]

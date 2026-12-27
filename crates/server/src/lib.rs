@@ -30,6 +30,7 @@ mod torznab;
 pub mod torznablang;
 pub mod trackerscron;
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,6 +103,8 @@ pub struct Server {
     background: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Сервер останавливается: пересчёт `stats.json` бросается.
     stopping: AtomicBool,
+    /// Трекеры, о которых уже сказано, что поиск их не показывает.
+    hidden: Mutex<BTreeSet<String>>,
 }
 
 /// Запрос после разбора: путь раскодирован (`r.URL.Path` в Go).
@@ -298,6 +301,7 @@ impl Server {
             wwwroot: OnceLock::new(),
             background: Mutex::new(Vec::new()),
             stopping: AtomicBool::new(false),
+            hidden: Mutex::default(),
             work_dir: OnceLock::new(),
             cf_auto: OnceLock::new(),
             sessions: OnceLock::new(),
@@ -648,6 +652,9 @@ impl Server {
                 Err(e) => std::panic::resume_unwind(e.into_panic()),
             };
             if let Some(name) = name {
+                if reply.body["status"] != "disabled" {
+                    me.warn_if_hidden(&name);
+                }
                 let mut run = TrackerRun::from_reply(
                     &name,
                     &op,
@@ -677,6 +684,20 @@ impl Server {
                 tracing::error!("panic in {}: {e}", req.path);
                 Response::error(500, r#"{"error":"internal server error"}"#)
             }
+        }
+    }
+
+    /// Парсер работает, а поиск его раздачи не показывает: легко принять за
+    /// поломку. Пишется один раз, пока настройки не исправят.
+    fn warn_if_hidden(&self, tracker: &str) {
+        let mut hidden = self.hidden.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.db.tracker_allowed(tracker) {
+            hidden.remove(tracker);
+        } else if hidden.insert(tracker.to_string()) {
+            tracing::warn!(
+                "{tracker}: the parser runs, but search does not show its releases: \
+                 check synctrackers and disable_trackers in init.yaml"
+            );
         }
     }
 
