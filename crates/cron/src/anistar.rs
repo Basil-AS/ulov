@@ -181,14 +181,10 @@ impl Parser {
                 continue;
             }
             if !buckets.contains_key(&key) {
-                let db = self.ctx.db.clone();
-                let k = key.clone();
-                match tokio::task::spawn_blocking(move || db.open_draft(&k)).await {
-                    Ok(Ok(b)) => {
-                        buckets.insert(key.clone(), b);
-                    }
-                    _ => return Err(total),
-                }
+                let Ok(b) = self.ctx.open_draft(&key).await else {
+                    return Err(total);
+                };
+                buckets.insert(key.clone(), b);
             }
             let url = as_string(incoming.get("url")).into_owned();
             if url.is_empty() {
@@ -244,16 +240,10 @@ impl Parser {
                 n.updated += 1;
             }
         }
-        let db = self.ctx.db.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            for (key, when) in changed {
-                if let Some(b) = buckets.remove(&key) {
-                    db.save_draft(&key, b, when);
-                }
-            }
-        })
-        .await;
-        Ok(n)
+        match self.ctx.save_drafts(buckets, changed).await {
+            Ok(()) => Ok(n),
+            Err(_) => Err(total),
+        }
     }
 
     /// `httpGet`: тело в CP1251. Ошибка запроса, ответ 403 и пустое тело —

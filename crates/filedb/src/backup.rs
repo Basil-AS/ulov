@@ -1,159 +1,122 @@
-//! Ежедневные резервные копии после записи индекса (`dailyBackup`,
-//! `dailyDataSnapshot`, `pruneDataSnapshots`):
-//!
-//! - `Data/masterDb_ДД-ММ-ГГГГ.bz` — копия индекса, хранятся 3 дня;
-//! - `Data/backup/fdb-ДД-ММ-ГГГГ/` — снимок `Data/fdb` на жёстких ссылках
-//!   вместе с `masterDb.bz`, хранятся 3 дня.
-//!
-//! Снимок на жёстких ссылках остаётся снимком только потому, что бакет никогда
-//! не переписывается на месте: запись создаёт новый файл и переименовывает его
-//! поверх, а старый inode живёт, пока на него ссылается снимок. Запись в живой
-//! файл испортила бы все снимки сразу.
+//! Копии базы: `Data/backup/ulov-ДД-ММ-ГГГГ.db`, раз в день, хранятся три дня.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::bucket::TMP_SUFFIX;
-use crate::fsutil::{self, WalkErrors};
-use crate::gotime;
+use crate::db::Db;
+use crate::store::{Base, DbError};
+use crate::{fsutil, gotime, store};
 
-/// Сколько дней хранить копии индекса и снимки.
+/// Сколько дней хранить копии.
 const KEEP_DAYS: i64 = 3;
 
-pub(crate) fn daily_backup(data_dir: &Path, master_path: &Path) {
-    let dir = master_path.parent().unwrap_or(data_dir);
-    let today = gotime::local_date_today();
-    let backup_path = dir.join(format!("masterDb_{today}.bz"));
-    if fs::metadata(&backup_path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        && let Err(e) = fsutil::copy_file_atomic(master_path, &backup_path)
-    {
-        tracing::warn!("filedb: masterDb backup failed: {e}");
-    }
+const PARTIAL: &str = ".partial";
 
-    daily_data_snapshot(data_dir);
-
-    let cutoff = gotime::local_days_ago(KEEP_DAYS);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name == "masterDb.bz" {
-            continue;
-        }
-        let Some(date) = name
-            .strip_prefix("masterDb_")
-            .and_then(|n| n.strip_suffix(".bz"))
-        else {
-            continue;
-        };
-        if gotime::parse_dd_mm_yyyy(date).is_some_and(|t| t < cutoff) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// Снимок `Data/fdb` в `Data/backup/fdb-ДД-ММ-ГГГГ`, раз в день. Собирается в
-/// `<имя>.partial` и переименовывается целиком, чтобы недостроенный снимок
-/// нельзя было принять за готовый.
-pub(crate) fn daily_data_snapshot(data_dir: &Path) {
-    let fdb = data_dir.join("fdb");
-    if !fdb.is_dir() {
-        return;
-    }
-    let root = data_dir.join("backup");
-    let today = gotime::local_date_today();
-    let final_dir = root.join(format!("fdb-{today}"));
-    if fs::metadata(&final_dir).is_ok() {
-        prune_data_snapshots(&root);
-        return;
-    }
-    let staging = fsutil::with_suffix(&final_dir, ".partial");
-    let _ = fs::remove_dir_all(&staging);
-    if let Err(e) = fsutil::create_dir_all(&staging) {
-        tracing::warn!("filedb: data snapshot failed: {e}");
-        return;
-    }
-
-    let (mut linked, mut failed) = (0usize, 0usize);
-    let _ = fsutil::walk_files(&fdb, WalkErrors::Skip, &mut |path| {
-        if path
-            .as_os_str()
-            .as_encoded_bytes()
-            .ends_with(TMP_SUFFIX.as_bytes())
-        {
-            return;
-        }
-        let Ok(rel) = path.strip_prefix(&fdb) else {
-            return;
-        };
-        let dst = staging.join(rel);
-        let ok = dst
-            .parent()
-            .is_none_or(|p| fsutil::create_dir_all(p).is_ok())
-            && fs::hard_link(path, &dst).is_ok();
-        if ok {
-            linked += 1;
-        } else {
-            failed += 1;
-        }
-    });
-    if linked == 0 {
-        let _ = fs::remove_dir_all(&staging);
-        // Пустой Data/fdb — обычное состояние свежей установки, о нём не пишем.
-        if failed > 0 {
-            tracing::warn!(
-                "filedb: data snapshot produced nothing (linked={linked} failed={failed})"
-            );
-        }
-        return;
-    }
-    // Индекс рядом с данными, чтобы восстановление из снимка было самодостаточным.
-    let master = data_dir.join("masterDb.bz");
-    if master.exists() {
-        let dst = staging.join("masterDb.bz");
-        if fs::hard_link(&master, &dst).is_err() {
-            let _ = fsutil::copy_file_atomic(&master, &dst);
-        }
-    }
-    if let Err(e) = fs::rename(&staging, &final_dir) {
-        let _ = fs::remove_dir_all(&staging);
-        tracing::warn!("filedb: data snapshot could not be published: {e}");
-        return;
-    }
-    if failed > 0 {
-        tracing::warn!(
-            "filedb: data snapshot {today} — {linked} buckets linked, {failed} could not be (is Data/backup on another filesystem?)"
-        );
-    } else {
-        tracing::info!("filedb: data snapshot {today} — {linked} buckets");
-    }
-    prune_data_snapshots(&root);
-}
-
-/// Удаляет снимки старше трёх дней и любые `.partial`, оставшиеся от прерванных прогонов.
-fn prune_data_snapshots(root: &Path) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    let cutoff = gotime::local_days_ago(KEEP_DAYS);
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(rest) = name.strip_prefix("fdb-") else {
-            continue;
-        };
-        if name.ends_with(".partial") || gotime::parse_dd_mm_yyyy(rest).is_some_and(|t| t < cutoff)
-        {
-            let path = entry.path();
-            if fs::remove_dir_all(&path).is_err() {
-                let _ = fs::remove_file(&path);
+impl Db {
+    /// Копия за сегодня, если её ещё нет, и уборка старых. Поиск и парсеры при этом
+    /// работают.
+    pub fn daily_copy(&self) -> Result<(), DbError> {
+        let dir = self.data_dir().join("backup");
+        let path = dir.join(format!("ulov-{}.db", gotime::local_date_today()));
+        if !path.exists() {
+            fsutil::create_dir_all(&dir)?;
+            let part = fsutil::with_suffix(&path, PARTIAL);
+            let _ = fs::remove_file(&part);
+            let copied = self
+                .store
+                .copy_to(&part)
+                .and_then(|()| Ok(fsutil::sync(&part)?))
+                .and_then(|()| Ok(fs::rename(&part, &path)?));
+            if copied.is_err() {
+                let _ = fs::remove_file(&part);
             }
+            copied?;
+            tracing::info!("database: copy for today is {}", path.display());
+        }
+        prune(&dir, "ulov-", ".db");
+        // Снимки и копии индекса прежних версий убирать больше некому.
+        prune(&dir, "fdb-", "");
+        prune(self.data_dir(), "masterDb_", ".bz");
+        Ok(())
+    }
+
+    /// Копии базы каталога `data_dir` от новых к старым: дата и что в ней испорчено.
+    /// Каждая читается целиком.
+    pub fn copies(data_dir: &Path) -> Vec<(String, Option<String>)> {
+        copies_of_days(data_dir)
+            .into_iter()
+            .map(|(date, path)| (date, damage(&path)))
+            .collect()
+    }
+
+    /// Ставит на место базы самую новую целую копию или копию за день `date` и
+    /// отдаёт её дату; `None` — такой нет. Прежний файл остаётся рядом как
+    /// `ulov.db.damaged`. База при этом никем не должна быть открыта.
+    pub fn restore_file(data_dir: &Path, date: &str) -> Result<Option<String>, DbError> {
+        let copy = copies_of_days(data_dir)
+            .into_iter()
+            .filter(|(day, _)| date.is_empty() || day == date)
+            .find(|(_, path)| damage(path).is_none());
+        let Some((day, copy)) = copy else {
+            return Ok(None);
+        };
+        let path = data_dir.join(store::FILE);
+        let new = fsutil::with_suffix(&path, ".restore");
+        fs::copy(&copy, &new)?;
+        fsutil::sync(&new)?;
+        // Журнал — часть испорченной базы: рядом с новой SQLite применил бы его к ней.
+        for part in ["", "-wal", "-shm"] {
+            let old = fsutil::with_suffix(&path, part);
+            if old.exists() {
+                fs::rename(&old, fsutil::with_suffix(&path, &format!(".damaged{part}")))?;
+            }
+        }
+        fs::rename(&new, &path)?;
+        Ok(Some(day))
+    }
+}
+
+/// Что испорчено в копии базы.
+fn damage(path: &Path) -> Option<String> {
+    match Base::open(path).and_then(|copy| copy.check()) {
+        Ok(found) => found.into_iter().next(),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// Копии прошлых дней от новых к старым: дата и файл.
+pub(crate) fn copies_of_days(data_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut days = dated(&data_dir.join("backup"), "ulov-", ".db");
+    days.sort_by_key(|(date, _)| std::cmp::Reverse(gotime::parse_dd_mm_yyyy(date)));
+    days
+}
+
+/// Файлы и каталоги `<prefix>ДД-ММ-ГГГГ<suffix>`: дата и путь.
+fn dated(dir: &Path, prefix: &str, suffix: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let date = name.to_str()?.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            gotime::parse_dd_mm_yyyy(date)?;
+            Some((date.to_owned(), entry.path()))
+        })
+        .collect()
+}
+
+/// Удаляет всё старше трёх дней и недописанное прерванными прогонами.
+fn prune(dir: &Path, prefix: &str, suffix: &str) {
+    let cutoff = gotime::local_days_ago(KEEP_DAYS);
+    let old = dated(dir, prefix, suffix)
+        .into_iter()
+        .filter(|(date, _)| gotime::parse_dd_mm_yyyy(date).is_some_and(|t| t < cutoff));
+    let partial = dated(dir, prefix, &format!("{suffix}{PARTIAL}"));
+    for (_, path) in old.chain(partial) {
+        if fs::remove_dir_all(&path).is_err() {
+            let _ = fs::remove_file(&path);
         }
     }
 }

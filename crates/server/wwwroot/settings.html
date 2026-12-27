@@ -188,45 +188,13 @@
               <p class="hint">То же для запросов приложения NUM.</p>
             </div>
             <div>
-              <label class="field-label" for="f_maxreadfile">Сколько файлов базы читать за один поиск <code class="key">maxreadfile</code></label>
-              <input type="number" class="field-input" id="f_maxreadfile" data-path="maxreadfile" min="1"/>
-              <p class="hint">Больше — полнее выдача по коротким запросам, но дольше ответ. Обычно 200.</p>
+              <label class="field-label" for="f_maxreadfile">Сколько имён читать за один поиск <code class="key">maxreadfile</code></label>
+              <input type="number" class="field-input" id="f_maxreadfile" data-path="maxreadfile" min="0"/>
+              <p class="hint">Больше — полнее выдача по коротким запросам, но дольше ответ. Обычно 200. 0 — без предела.</p>
             </div>
             <div>
-              <label class="field-label" for="f_fdbPathLevels">Вложенность папок базы <code class="key">fdbPathLevels</code></label>
-              <input type="number" class="field-input" id="f_fdbPathLevels" data-path="fdbPathLevels" min="0" max="2"/>
-              <p class="hint">2 — обычная. Не меняйте у работающей базы: старые файлы не найдутся.</p>
-            </div>
-            </div>
-          </div>
-        </details>
-
-        <!-- Evercache -->
-        <details class="section">
-          <summary>
-            <span>Кэш базы в памяти</span>
-            <svg class="chevron w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
-          </summary>
-          <div class="body space-y-4">
-            <div class="grid-fields">
-            <div>
-              <div class="checkbox-row"><input type="checkbox" id="f_evercache_enable" data-path="evercache.enable"/><label for="f_evercache_enable">Держать недавно прочитанное в памяти <code class="key">enable</code></label></div>
-              <p class="hint">Поиск реже обращается к диску.</p>
-            </div>
-            <div>
-              <label class="field-label" for="f_evercache_validHour">Сколько часов хранить <code class="key">validHour</code></label>
-              <input type="number" class="field-input" id="f_evercache_validHour" data-path="evercache.validHour" min="0"/>
-              <p class="hint">Обычно 1. При 0 кэш не работает, а поиск читает все подходящие файлы.</p>
-            </div>
-            <div>
-              <label class="field-label" for="f_evercache_maxOpenWriteTask">Сколько файлов держать <code class="key">maxOpenWriteTask</code></label>
-              <input type="number" class="field-input" id="f_evercache_maxOpenWriteTask" data-path="evercache.maxOpenWriteTask" min="1"/>
-              <p class="hint">На машине с 1 ГБ памяти хватит 200–300. Сверх того есть общий предел: около 60 МБ.</p>
-            </div>
-            <div>
-              <label class="field-label" for="f_evercache_dropCacheTake">Сколько убирать, когда место кончилось <code class="key">dropCacheTake</code></label>
-              <input type="number" class="field-input" id="f_evercache_dropCacheTake" data-path="evercache.dropCacheTake" min="1"/>
-              <p class="hint">Первыми уходят самые старые.</p>
+              <div class="checkbox-row"><input type="checkbox" id="f_trackerslist" data-path="trackerslist"/><label for="f_trackerslist">Собирать список живых трекеров <code class="key">trackerslist</code></label></div>
+              <p class="hint">Раз в час проверяет адреса трекеров из всех раздач. Список — на странице <code>/trackers.txt</code>.</p>
             </div>
             </div>
           </div>

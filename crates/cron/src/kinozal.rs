@@ -625,12 +625,7 @@ impl Parser {
                 continue;
             }
             if !buckets.contains_key(&key) {
-                let db = self.ctx.db.clone();
-                let read_key = key.clone();
-                let bucket = tokio::task::spawn_blocking(move || db.open_draft(&read_key))
-                    .await
-                    .map_err(|e| CronError::new(e.to_string()))?
-                    .map_err(|e| CronError::new(e.to_string()))?;
+                let bucket = self.ctx.open_draft(&key).await?;
                 buckets.insert(key.clone(), bucket);
             }
 
@@ -685,16 +680,7 @@ impl Parser {
             }
         }
 
-        let db = self.ctx.db.clone();
-        tokio::task::spawn_blocking(move || {
-            for (key, when) in changed {
-                if let Some(bucket) = buckets.remove(&key) {
-                    db.save_draft(&key, bucket, when);
-                }
-            }
-        })
-        .await
-        .map_err(|e| CronError::new(e.to_string()))?;
+        self.ctx.save_drafts(buckets, changed).await?;
         Ok(counts)
     }
 

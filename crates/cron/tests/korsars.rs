@@ -22,6 +22,8 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/broken.rs"]
+mod broken;
 #[path = "support/names.rs"]
 mod names;
 
@@ -291,13 +293,12 @@ fn mask_time(v: &str, start: GoTime) -> Value {
 
 /// Бакеты и индекс, как `anilibertyDump` генератора.
 fn dump(db: &Arc<Db>, start: GoTime) -> (Value, Value) {
-    db.save_changes_to_file_now().unwrap();
     let mut buckets = serde_json::Map::new();
     let mut index = serde_json::Map::new();
     for (key, info) in db.master_entries() {
         let when = gotime::format_rfc3339_nano(info.update_time);
         index.insert(key.clone(), mask_time(&when, start));
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let mut rows: serde_json::Map<String, Value> =
             serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
         for row in rows.values_mut() {
@@ -375,7 +376,7 @@ async fn matches_go_parser() {
     )
     .unwrap();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &work));
+    let db = Arc::new(Db::open(cfg.clone(), &work).unwrap());
     let start = GoTime::now();
 
     let mut got = serde_json::Map::new();
@@ -507,9 +508,9 @@ async fn matches_go_parser() {
     got.insert("changed".into(), reply(&cron, "parse", "").await);
     requests.insert("changed".into(), take(false));
 
-    // Бакет «Сломанный / Broken» не читается (на его месте каталог): записи
+    // Бакет «Сломанный / Broken» не читается: записи
     // страницы 46 не пишутся, остальные разделы — да.
-    std::fs::create_dir_all(db.path_db(&name_to_hash("Сломанный", "Broken"))).unwrap();
+    broken::add(&db, &name_to_hash("Сломанный", "Broken"));
     site.lock().unwrap().phase = "broken";
     got.insert("broken".into(), reply(&cron, "parse", "").await);
     requests.insert("broken".into(), take(false));
@@ -561,7 +562,7 @@ async fn matches_go_parser() {
         let mut row = b[&url].as_deref().unwrap().clone();
         row.insert(field.into(), value);
         b.insert(url, Some(row.into()));
-        db.save_bucket(&key, b, GoTime::now());
+        db.save_bucket(&key, b, GoTime::now()).unwrap();
     };
     edit(
         "/viewtopic.php?t=4302",
@@ -684,6 +685,7 @@ async fn matches_go_parser() {
     lines.sort();
     got.insert("requests".into(), Value::Object(requests));
     got.insert("log".into(), json!(lines));
+    broken::remove(&db);
     let (buckets, index) = dump(&db, start);
     got.insert("buckets".into(), buckets);
     got.insert("index".into(), index);
@@ -742,7 +744,7 @@ async fn delays_like_go() {
     .unwrap();
     let mut cfg = config(&format!("http://{addr}"), "stub-user", "stub pass&=");
     cfg.trackers.korsars.parse_delay = 400;
-    let db = Arc::new(Db::new(cfg.clone(), dir));
+    let db = Arc::new(Db::open(cfg.clone(), dir).unwrap());
     let (cron, _) = setup(cfg, &db, dir);
     cron.ctx().record_pauses(log.clone());
 
@@ -817,7 +819,7 @@ async fn rows_go_loses() {
     )
     .unwrap();
     let cfg = config(&format!("http://{addr}"), "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), dir));
+    let db = Arc::new(Db::open(cfg.clone(), dir).unwrap());
     let (cron, _) = setup(cfg, &db, dir);
     let start = GoTime::now();
     let msk = jiff::tz::TimeZone::get("Europe/Moscow").unwrap();
@@ -987,7 +989,7 @@ impl NoVipEnv {
         )
         .unwrap();
         let cfg = config(&host, "stub-user", "stub pass&=");
-        let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+        let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
         let (cron, _) = setup(cfg, &db, dir.path());
         cron.ctx().skip_fixed_pauses();
         NoVipEnv {
@@ -1099,7 +1101,7 @@ async fn torrents_without_vip() {
         let url = format!("{}/viewtopic.php?t={id}", env.host);
         let row = b.get_mut(&url).unwrap().as_mut().unwrap();
         Arc::make_mut(row).insert("magnet".into(), json!(magnet));
-        env.db.save_bucket(&key, b, GoTime::now());
+        env.db.save_bucket(&key, b, GoTime::now()).unwrap();
     };
     edit(
         2,
@@ -1111,7 +1113,6 @@ async fn torrents_without_vip() {
     assert_eq!(asked, log(&["1003 one"]));
     assert_eq!(env.magnet(2), "magnet:?xt=urn:btih:bb");
     assert!(env.magnet(3).contains("&dn=three&"));
-    env.db.save_changes_to_file_now().unwrap();
     let (buckets, _) = dump(&env.db, GoTime::now());
     assert!(!buckets.to_string().contains("OWNKEY"));
 }

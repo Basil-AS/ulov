@@ -231,12 +231,7 @@ impl Parser {
                 continue;
             }
             if !buckets.contains_key(&key) {
-                let db = self.ctx.db.clone();
-                let k = key.clone();
-                let b = tokio::task::spawn_blocking(move || db.open_draft(&k))
-                    .await
-                    .ok()?
-                    .ok()?;
+                let b = self.ctx.open_draft(&key).await.ok()?;
                 buckets.insert(key.clone(), b);
             }
             let url = as_string(incoming.get("url")).into_owned();
@@ -299,15 +294,7 @@ impl Parser {
                 n.updated += 1;
             }
         }
-        let db = self.ctx.db.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            for (key, when) in changed {
-                if let Some(b) = buckets.remove(&key) {
-                    db.save_draft(&key, b, when);
-                }
-            }
-        })
-        .await;
+        self.ctx.save_drafts(buckets, changed).await.ok()?;
         Some(n)
     }
 

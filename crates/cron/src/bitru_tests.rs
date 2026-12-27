@@ -15,6 +15,9 @@ use ulov_filedb::Bucket;
 use super::*;
 use crate::pauses::PauseLog;
 
+#[path = "../tests/support/broken.rs"]
+mod broken;
+
 const HOST: &str = "https://bitru.test";
 
 /// Раздача, как её отдаёт API: числа строками, лишние поля есть.
@@ -621,7 +624,7 @@ impl Env {
         cfg.trackers.bitru.log = true;
         let data = dir.path().join("Data");
         std::fs::create_dir_all(&data).unwrap();
-        let db = Arc::new(Db::new(cfg.clone(), &data));
+        let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
         let fetcher = Fetcher::new(cfg.clone(), &data, Arc::new(NoFlare(site.log.clone())));
         let ctx = Arc::new(Ctx::new(cfg, db, fetcher, data));
         ctx.record_pauses(site.log.clone());
@@ -660,7 +663,7 @@ impl Env {
 
     fn bucket(&self, name: &str, original: &str) -> Bucket {
         let key = name_to_hash(name, original);
-        self.ctx.db.open_read_or_empty(&key).unwrap()
+        self.ctx.db.open_read(&key).unwrap()
     }
 
     fn record(&self, name: &str, id: i64) -> Torrent {
@@ -675,7 +678,7 @@ impl Env {
         let mut b = self.bucket(name, original);
         b.insert(url.into(), t.as_object().cloned().map(Arc::new));
         let key = name_to_hash(name, original);
-        self.ctx.db.save_bucket(&key, b, GoTime::now());
+        self.ctx.db.save_bucket(&key, b, GoTime::now()).unwrap();
     }
 
     fn temp(&self, name: &str) -> Option<Value> {
@@ -1229,8 +1232,7 @@ async fn an_unreadable_bucket() {
     for i in 1..=3 {
         e.site.put(movie(i, T0 + i));
     }
-    let path = e.ctx.db.path_db(&name_to_hash("Фильм2", "Фильм2"));
-    std::fs::create_dir_all(&path).unwrap();
+    broken::add(&e.ctx.db, &name_to_hash("Фильм2", "Фильм2"));
     assert_eq!(sum(e.parser.parse().await), "ok 3 +2 ~0 =0 !1");
     assert_eq!(e.site.requests(), ["list ..", "get 3", "get 1"]);
     let log = e.plog();

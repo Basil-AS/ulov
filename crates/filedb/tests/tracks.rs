@@ -1,7 +1,7 @@
 //! Запись дорожек (`TracksDb::put`) и числа попыток их анализа
 //! (`Db::set_ffprobe_attempt`). Сверка с Go — в `ulov-tracks`
-//! (`tests/manager.rs`), здесь — то, чего у Go нет: замок ключа, несохранённая
-//! версия бакета, запись через временный файл.
+//! (`tests/manager.rs`), здесь — то, чего у Go нет: замок ключа и запись
+//! через временный файл.
 
 use std::fs;
 use std::path::Path;
@@ -94,14 +94,15 @@ fn torrent(n: u8) -> serde_json::Map<String, serde_json::Value> {
     v.as_object().unwrap().clone()
 }
 
+fn open(dir: &Path) -> Db {
+    Db::open(ulov_config::Config::defaults(), dir).unwrap()
+}
+
 fn saved(dir: &Path, key: &str) -> Db {
-    fs::create_dir_all(dir.join("fdb")).unwrap();
-    let db = Db::new(ulov_config::Config::defaults(), dir);
-    assert!(db.config().evercache.enable, "проверяется и кэш бакетов");
+    let db = open(dir);
     let bucket = (1..=2).map(|n| (format!("http://{n}"), Some(torrent(n).into())));
     let at = ulov_filedb::gotime::parse_rfc3339_strict("2026-01-02T03:04:05Z").unwrap();
-    db.save_bucket(key, bucket.collect(), at);
-    db.save_changes_to_file_now().unwrap();
+    db.save_bucket(key, bucket.collect(), at).unwrap();
     db
 }
 
@@ -114,21 +115,13 @@ fn an_attempt_changes_one_number() {
     let tmp = tempfile::tempdir().unwrap();
     let key = name_to_hash("Имя", "Имя");
     let db = saved(tmp.path(), &key);
-    let index = (
-        db.master_entries(),
-        fs::read(tmp.path().join("masterDb.bz")).unwrap(),
-    );
-    let mut want = db.open_read(&key).unwrap(); // и в кэш
+    let index = db.master_entries();
+    let mut want = db.open_read(&key).unwrap();
 
     assert!(db.set_ffprobe_attempt(&key, "http://1", HASH, 3).unwrap());
     let t = want.get_mut("http://1").unwrap().as_mut().unwrap();
     Arc::make_mut(t).insert("ffprobe_tryingdata".into(), 3.into());
-    // Из памяти, с диска после записи и в новом процессе.
     assert_eq!(db.open_read(&key).unwrap(), want);
-    db.persist_pending_changes();
-    assert_eq!(db.open_read(&key).unwrap(), want);
-    let fresh = Db::new(ulov_config::Config::defaults(), tmp.path());
-    assert_eq!(fresh.open_read(&key).unwrap(), want);
 
     // Менять нечего: число то же, другая раздача, записи нет.
     for (key, url, hash, n) in [
@@ -140,37 +133,19 @@ fn an_attempt_changes_one_number() {
             4,
         ),
         (&key, "http://3", HASH, 4),
+        (&name_to_hash("нет", "нет"), "http://1", HASH, 4),
     ] {
         assert!(
             !db.set_ffprobe_attempt(key, url, hash, n).unwrap(),
             "{key} {url}"
         );
     }
-    assert_eq!(db.dirty_count(), 0);
-
-    // Индекс прежний и в памяти, и на диске.
-    db.persist_pending_changes();
-    let after = (
-        db.master_entries(),
-        fs::read(tmp.path().join("masterDb.bz")).unwrap(),
-    );
-    assert_eq!(after, index);
-
-    // Бакета нет или он не читается — ошибка, и он остаётся как есть.
-    let missing = name_to_hash("нет", "нет");
-    db.set_ffprobe_attempt(&missing, "http://1", HASH, 4)
-        .unwrap_err();
-    assert!(!db.path_db(&missing).exists());
-    fs::write(db.path_db(&key), b"broken").unwrap();
-    let fresh = Db::new(ulov_config::Config::defaults(), tmp.path());
-    fresh
-        .set_ffprobe_attempt(&key, "http://1", HASH, 4)
-        .unwrap_err();
-    assert_eq!(fresh.dirty_count(), 0);
+    assert_eq!(db.open_read(&key).unwrap(), want);
+    assert_eq!(db.master_entries(), index);
 }
 
 /// Попытки пишутся под замком ключа: одновременные правки соседних записей
-/// бакета и его запись на диск друг друга не затирают.
+/// бакета друг друга не затирают.
 #[test]
 fn attempts_do_not_lose_concurrent_changes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -188,15 +163,10 @@ fn attempts_do_not_lose_concurrent_changes() {
             })
         })
         .collect();
-    while writers.iter().any(|w| !w.is_finished()) {
-        db.flush_dirty_buckets();
-    }
     for w in writers {
         w.join().unwrap();
     }
-    db.save_changes_to_file_now().unwrap();
-    let fresh = Db::new(ulov_config::Config::defaults(), tmp.path());
-    let b = fresh.open_read(&key).unwrap();
+    let b = db.open_read(&key).unwrap();
     assert_eq!(
         (attempt(&b, "http://1"), attempt(&b, "http://2")),
         (300, 300)

@@ -418,13 +418,12 @@ fn dump(
     mirror: &str,
     start: jiff::Timestamp,
 ) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let moscow = TimeZone::get("Europe/Moscow").unwrap();
     let today = start.to_zoned_datetime(moscow.clone()).date();
     let yesterday = today.yesterday().unwrap();
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let bucket = db.open_read_no_cache(&key).unwrap();
+        let bucket = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&bucket)
             .unwrap()
             .replace(mirror, "http://MIRROR")
@@ -507,7 +506,7 @@ async fn matches_go_parser() {
     std::fs::create_dir_all(data.join("temp")).unwrap();
     std::fs::write(data.join("temp/ultradox_taskParse.json"), PLANTED_TASKS).unwrap();
     let cfg = config(&format!("{front}/"));
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let cron = setup(cfg.clone(), db.clone(), &data);
     let start = jiff::Timestamp::now();
 

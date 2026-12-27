@@ -260,10 +260,9 @@ async fn run(cron: &Cron, op: &str, query: &str) -> ulov_cron::Reply {
 /// Бакеты базы в виде эталона: адрес сервера — http://HOST, «сейчас»
 /// замаскировано, голоса и языки отсортированы.
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -307,7 +306,7 @@ async fn matches_go_parser() {
     std::fs::create_dir_all(data.join("temp")).unwrap();
     std::fs::write(data.join("temp/nnmclub_taskParse.json"), PLANTED_TASKS).unwrap();
     let cfg = config(&host, "stub-user", "stub pass&=", "");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     // Сессия участника с прошлого запуска: входа нет.
     let cron = setup(
         cfg,
@@ -402,7 +401,7 @@ async fn statuses_without_a_crawl() {
     let host = serve_site(site.clone()).await;
     let (_dir, data) = tmp();
     let cfg = config(&host, "stub-user", "stub pass&=", "");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let cron = setup(cfg, db, &data, None);
 
     let mut cfg = cron.ctx().config().as_ref().clone();
@@ -425,7 +424,7 @@ async fn a_site_in_utf8_is_read_the_same() {
         let host = serve(Shared::default(), in_utf8).await;
         let (_dir, data) = tmp();
         let cfg = config(&host, "", "", "");
-        let db = Arc::new(Db::new(cfg.clone(), &data));
+        let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
         let cron = setup(cfg, db.clone(), &data, None);
         let r = run(&cron, "parse", "").await;
         got.push((r.body["added"].clone(), utf8::titles(&db)));

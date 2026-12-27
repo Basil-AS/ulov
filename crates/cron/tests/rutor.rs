@@ -158,10 +158,9 @@ async fn run(cron: &Cron, op: &str, query: &str) -> ulov_cron::Reply {
 }
 
 fn dump(db: &Arc<Db>, host: &str) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let bucket = db.open_read_no_cache(&key).unwrap();
+        let bucket = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&bucket)
             .unwrap()
             .replace(host, "http://HOST");
@@ -222,7 +221,7 @@ async fn matches_go_parser() {
     std::fs::create_dir_all(data.join("temp")).unwrap();
     std::fs::write(data.join("temp/rutor_taskParse.json"), PLANTED_TASKS).unwrap();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let cron = setup(cfg, db.clone(), &data);
 
     assert!(cron.has_route("rutor", "parse"));
@@ -287,7 +286,7 @@ async fn matches_go_parser() {
 async fn config_missing_does_not_crawl() {
     let (_dir, data) = tmp();
     let cfg = config("");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let cron = setup(cfg, db, &data);
     let reply = run(&cron, "parse", "").await;
     assert_eq!(

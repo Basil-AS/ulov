@@ -1,28 +1,29 @@
-//! `ulov maintain` — проверка базы и восстановление бакетов без сервера
-//! (`cmd/maintain.go` в jacred-go). То же делают `/dev/findcorrupt` и
-//! `/dev/restorebucket`; команда нужна, когда сервер не поднимается или занят.
-//! Тексты — как у Go: их сверяет `tests/maintain.rs`.
+//! `ulov maintain` — проверка базы и восстановление из копий дня без сервера; у
+//! jacred-go — `cmd/maintain.go`. То же с отдельными бакетами делают
+//! `/dev/findcorrupt` и `/dev/restorebucket`; команда нужна, когда сервер не
+//! поднимается или испорчен сам файл базы.
 
 use std::io::Write;
 use std::path::Path;
 
-use ulov_filedb::{Db, go_errno_text};
+use ulov_filedb::{DB_FILE, Db, DbError};
 
-const USAGE: &str = "ulov maintain — offline FileDB integrity check and restore
+const USAGE: &str = "ulov maintain — offline check and restore of the base (Data/ulov.db)
 
-  ulov maintain [--mode=report|restore] [--date=DD-MM-YYYY] [--key=<fdbKey>]
+  ulov maintain [--mode=report|restore] [--date=DD-MM-YYYY] [--key=<key>]
 
-  --mode=report    scan for unreadable buckets and print what could restore
-                   them. Changes nothing. The default.
-  --mode=restore   restore every unreadable bucket from a snapshot, or just
-                   --key if given.
-  --date           restore from a chosen snapshot day instead of the newest.
+  --mode=report    check the file and every record, print what could restore
+                   the damaged ones. Changes nothing. The default.
+  --mode=restore   restore every unreadable bucket from a daily copy, or just
+                   --key if given. If the file itself is damaged, the newest
+                   sound copy takes its place, and the file is kept as
+                   Data/ulov.db.damaged.
+  --date           restore from a chosen day instead of the newest.
   --key            act on one bucket key (as report prints it).
 
 Run it from the directory that holds init.yaml and Data/, the same place the
 server runs from. The server does not have to be stopped for --mode=report.
-For --mode=restore, stop it: a bucket with unflushed changes is refused anyway,
-but a running parser can write the file again underneath you.
+For --mode=restore, stop it.
 ";
 
 struct Flags {
@@ -96,43 +97,26 @@ pub fn run(
         }
     };
 
-    // Из настроек нужна только раскладка файлов (`fdbPathLevels`). Без init.yaml
-    // `load_config` записал бы файл по умолчанию, а отчёт ничего не меняет.
-    let config = dir.join("init.yaml");
-    let cfg = if config.exists() {
-        match ulov_config::load_config(&config) {
-            Ok(loaded) => loaded.config,
-            Err(e) => {
-                let e = go_errno_text(&e);
-                writeln!(
-                    err,
-                    "maintain: could not read init.yaml ({e}) — using defaults"
-                )?;
-                ulov_config::Config::defaults()
-            }
+    let data = dir.join("Data");
+    let db = match open_sound(&data) {
+        Ok(db) => db,
+        Err(Unfit::Missing) => {
+            writeln!(
+                err,
+                "maintain: no Data/ulov.db here
+Run this from the directory that holds init.yaml and Data/. The base of an
+older version (Data/fdb) is moved when ulov starts."
+            )?;
+            return Ok(2);
         }
-    } else {
-        writeln!(
-            err,
-            "maintain: no init.yaml here — using default path layout"
-        )?;
-        ulov_config::Config::defaults()
+        Err(Unfit::Unavailable(e)) => {
+            writeln!(err, "maintain: {e}")?;
+            return Ok(1);
+        }
+        Err(Unfit::Damaged(what)) => {
+            return whole_file(&data, &what, restore, &flags.date, out);
+        }
     };
-    if let Err(e) = std::fs::metadata(dir.join("Data/fdb")) {
-        let e = go_errno_text(&e);
-        writeln!(err, "maintain: no Data/fdb here (stat Data/fdb: {e})")?;
-        writeln!(
-            err,
-            "Run this from the directory that holds init.yaml and Data/."
-        )?;
-        return Ok(2);
-    }
-
-    let db = Db::new(cfg, dir.join("Data"));
-    if let Err(e) = db.rebuild_indexes() {
-        writeln!(err, "maintain: could not load the index: {e}")?;
-        return Ok(1);
-    }
     let one = flags.key.trim();
     let keys = if one.is_empty() {
         writeln!(out, "scanning buckets…")?;
@@ -148,8 +132,6 @@ pub fn run(
     writeln!(out, "{} unreadable bucket(s):", keys.len())?;
     let mut restorable = 0;
     for key in &keys {
-        // Есть снимок и снимок читается — разное: живой файл и снимок бывают
-        // одним inode, и запись поверх портит оба.
         let (good, bad): (Vec<_>, Vec<_>) = db
             .snapshots_for_key(key)
             .into_iter()
@@ -175,8 +157,7 @@ pub fn run(
         } else {
             writeln!(
                 out,
-                "      NO SNAPSHOT at all; the next save of this key rewrites it, and\n      \
-                 its records come back on the next sweep"
+                "      NO SNAPSHOT at all; its records come back on the next sweep"
             )?;
         }
     }
@@ -220,4 +201,78 @@ pub fn run(
         "\n{done} restored, {failed} failed, {left} unreadable bucket(s) left"
     )?;
     Ok(i32::from(failed > 0 || left > 0))
+}
+
+/// Почему с базой нельзя работать.
+enum Unfit {
+    Missing,
+    /// Файл испорчен: что именно.
+    Damaged(String),
+    /// Нет доступа, другая версия и тому подобное: копии тут не помогут.
+    Unavailable(DbError),
+}
+
+/// Открывает базу, если файл цел.
+fn open_sound(data: &Path) -> Result<Db, Unfit> {
+    if !data.join(DB_FILE).exists() {
+        // Файла нет, а копии есть — его можно вернуть.
+        return Err(match Db::copies(data).is_empty() {
+            true => Unfit::Missing,
+            false => Unfit::Damaged("the file is missing".into()),
+        });
+    }
+    let checked = Db::open(ulov_config::Config::defaults(), data).and_then(|db| {
+        let found = db.check()?;
+        Ok((db, found))
+    });
+    match checked {
+        Ok((db, found)) if found.is_empty() => Ok(db),
+        Ok((_, found)) => Err(Unfit::Damaged(found.join("\n  "))),
+        Err(e) if e.is_damage() => Err(Unfit::Damaged(e.to_string())),
+        Err(e) => Err(Unfit::Unavailable(e)),
+    }
+}
+
+/// Испорчен сам файл: отчёт о копиях дня или самая новая целая на его место.
+fn whole_file(
+    data: &Path,
+    what: &str,
+    restore: bool,
+    date: &str,
+    out: &mut dyn Write,
+) -> std::io::Result<i32> {
+    writeln!(out, "Data/{DB_FILE} is damaged:\n  {what}")?;
+    let copies = Db::copies(data);
+    for (day, damage) in &copies {
+        let state = damage.as_deref().unwrap_or("sound");
+        writeln!(out, "copy of {day}: {state}")?;
+    }
+    if !restore {
+        let sound = copies.iter().any(|(_, damage)| damage.is_none());
+        let next = match sound {
+            true => {
+                "Stop ulov and re-run with --mode=restore to put the newest sound copy in place."
+            }
+            false => "NO SOUND COPY",
+        };
+        writeln!(out, "\n{next}")?;
+        return Ok(i32::from(!sound));
+    }
+    match Db::restore_file(data, date) {
+        Ok(Some(day)) => {
+            writeln!(
+                out,
+                "\nrestored from the copy of {day}; the damaged file is Data/{DB_FILE}.damaged"
+            )?;
+            Ok(0)
+        }
+        Ok(None) => {
+            writeln!(out, "\nFAILED: no sound copy")?;
+            Ok(1)
+        }
+        Err(e) => {
+            writeln!(out, "\nFAILED: {e}")?;
+            Ok(1)
+        }
+    }
 }

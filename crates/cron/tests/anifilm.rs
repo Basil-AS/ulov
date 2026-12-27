@@ -21,6 +21,8 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/broken.rs"]
+mod broken;
 #[path = "support/names.rs"]
 mod names;
 
@@ -367,14 +369,13 @@ fn mask_time(v: &str, start: GoTime, end: GoTime) -> Value {
 
 /// Бакеты и индекс, как `anifilmDump` генератора.
 fn dump(db: &Arc<Db>, start: GoTime) -> (Value, Value) {
-    db.save_changes_to_file_now().unwrap();
     let end = GoTime::now();
     let mut buckets = serde_json::Map::new();
     let mut index = serde_json::Map::new();
     for (key, info) in db.master_entries() {
         let when = gotime::format_rfc3339_nano(info.update_time);
         index.insert(key.clone(), mask_time(&when, start, end));
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let mut rows: serde_json::Map<String, Value> =
             serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
         for row in rows.values_mut() {
@@ -513,7 +514,7 @@ async fn matches_go_parser() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().to_path_buf();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &work));
+    let db = Arc::new(Db::open(cfg.clone(), &work).unwrap());
     let start = GoTime::now();
 
     let mut got = serde_json::Map::new();
@@ -616,7 +617,7 @@ async fn matches_go_parser() {
         let mut row = b[&url].as_deref().unwrap().clone();
         row.insert(field.into(), value);
         b.insert(url, Some(row.into()));
-        db.save_bucket(&key, b, GoTime::now());
+        db.save_bucket(&key, b, GoTime::now()).unwrap();
     };
     edit(
         "Евангелион",
@@ -659,7 +660,7 @@ async fn matches_go_parser() {
     run!("changed", p, "");
 
     // Бакет «Сломанный / Broken» не читается: страница serials/2 — failed.
-    std::fs::create_dir_all(db.path_db(&name_to_hash("Сломанный", "Broken"))).unwrap();
+    broken::add(&db, &name_to_hash("Сломанный", "Broken"));
     site.lock().unwrap().phase = "broken";
     run!("broken", p, "");
 
@@ -753,6 +754,7 @@ async fn matches_go_parser() {
     lines.sort();
     got.insert("requests".into(), Value::Object(requests));
     got.insert("log".into(), json!(lines));
+    broken::remove(&db);
     let (buckets, index) = dump(&db, start);
     got.insert("buckets".into(), buckets);
     got.insert("index".into(), index);
@@ -797,7 +799,7 @@ async fn delays_like_go() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(&host, "", "");
     cfg.trackers.anifilm.parse_delay = 300;
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let (c, _) = setup(cfg, &db, root.path());
     c.ctx().record_pauses(log.clone());
     assert_eq!(reply(&c, "").await["status"], "ok");

@@ -16,6 +16,7 @@ use jiff::tz::TimeZone;
 use regex::Regex;
 use ulov_config::go_quote;
 use ulov_cron::goregex;
+pub(crate) use ulov_filedb::go_errno_text;
 
 /// `jobLineRe`: пять полей расписания, затем `curl`, флаги и адрес в кавычках.
 static JOB_LINE: LazyLock<Regex> = LazyLock::new(|| {
@@ -275,24 +276,6 @@ pub(crate) fn read_file(path: &Path, shown: &Path) -> Result<(Vec<Entry>, Vec<St
 /// `*fs.PathError` Go: `<операция> <путь>: <текст errno>`.
 pub(crate) fn go_path_error(op: &str, path: &Path, e: &io::Error) -> String {
     format!("{op} {}: {}", path.display(), go_errno_text(e))
-}
-
-/// Текст errno, как у `syscall.Errno.Error()`: строка strerror со строчной
-/// первой буквой и без «(os error N)».
-pub(crate) fn go_errno_text(e: &io::Error) -> String {
-    let text = e.to_string();
-    let text = match e.raw_os_error() {
-        Some(code) => text
-            .strip_suffix(&format!(" (os error {code})"))
-            .unwrap_or(&text)
-            .to_string(),
-        None => text,
-    };
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(c) => c.to_lowercase().chain(chars).collect(),
-        None => text,
-    }
 }
 
 /// Разобранное расписание из пяти полей, по набору флагов на поле.

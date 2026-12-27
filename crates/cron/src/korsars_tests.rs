@@ -128,7 +128,7 @@ impl ulov_fetch::FlareBackend for NoFlare {
 fn parser_in(dir: &std::path::Path) -> Parser {
     let mut cfg = ulov_config::Config::defaults();
     cfg.trackers.korsars.host = "http://127.0.0.1:1".into();
-    let db = Arc::new(ulov_filedb::Db::new(cfg.clone(), dir));
+    let db = Arc::new(ulov_filedb::Db::open(cfg.clone(), dir).unwrap());
     let fetcher = ulov_fetch::Fetcher::new(cfg.clone(), dir, Arc::new(NoFlare));
     Parser::new(Arc::new(Ctx::new(cfg, db, fetcher, dir)))
 }

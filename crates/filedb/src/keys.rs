@@ -2,8 +2,12 @@
 //! `core.MD5` и `DB.PathDb` из jacred-go.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use md5::{Digest, Md5};
+
+/// Ключ бакета, `имя:оригинал` ([`name_to_hash`]).
+pub type Key = Arc<str>;
 
 /// Нормализованное имя для поиска: нижний регистр, только латиница, кириллица
 /// `а-я` и цифры, `ё` → `е`, `щ` → `ш`. Порт `core.SearchName`
@@ -63,7 +67,7 @@ pub(crate) fn md5_from_path(path: &Path) -> Option<u128> {
     u128::from_str_radix(&hex, 16).ok()
 }
 
-/// Путь к файлу бакета (`DB.PathDb`). При `fdbPathLevels` 2 или 0 —
+/// Путь к файлу бакета старой базы (`DB.PathDb`). При `fdbPathLevels` 2 или 0 —
 /// `fdb/<2 символа md5>/<остальные 30>`, при любом другом значении —
 /// `fdb/<1 символ>/<весь md5>`.
 pub fn bucket_path(data_dir: &Path, path_levels: i64, key: &str) -> PathBuf {

@@ -51,7 +51,6 @@ pub fn marshal_yaml(cfg: &Config) -> String {
     b.push('\n');
 
     // БД и слияние
-    scalar(&mut b, "fdbPathLevels", &cfg.fdb_path_levels);
     scalar(&mut b, "mergeduplicates", &cfg.merge_duplicates);
     scalar(&mut b, "mergenumduplicates", &cfg.merge_num_duplicates);
     b.push('\n');
@@ -88,6 +87,7 @@ pub fn marshal_yaml(cfg: &Config) -> String {
 
     // Поиск
     scalar(&mut b, "maxreadfile", &cfg.max_read_file);
+    scalar(&mut b, "trackerslist", &cfg.trackers_list);
     b.push('\n');
 
     // Дорожки
@@ -98,19 +98,6 @@ pub fn marshal_yaml(cfg: &Config) -> String {
     b.push_str("tracksinterval:\n");
     indented(&mut b, 2, "task0", &cfg.tracks_interval.task0);
     indented(&mut b, 2, "task1", &cfg.tracks_interval.task1);
-    b.push('\n');
-
-    // Evercache
-    b.push_str("evercache:\n");
-    indented(&mut b, 2, "enable", &cfg.evercache.enable);
-    indented(&mut b, 2, "validHour", &cfg.evercache.valid_hour);
-    indented(
-        &mut b,
-        2,
-        "maxOpenWriteTask",
-        &cfg.evercache.max_open_write_task,
-    );
-    indented(&mut b, 2, "dropCacheTake", &cfg.evercache.drop_cache_take);
     b.push('\n');
 
     // Torznab XML

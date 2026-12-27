@@ -52,7 +52,7 @@ pub fn fdb(s: &Server, req: &Request) -> Response {
         limit = 20;
     }
     let mut out = Vec::new();
-    for item in s.db.ordered_master_entries().iter() {
+    for item in s.db.entries_after(i64::MIN) {
         if !keyq.is_empty() && !item.key.contains(&keyq) {
             continue;
         }
@@ -118,15 +118,12 @@ pub fn fdb_torrents(s: &Server, req: &Request) -> Response {
     let mut nextread = false;
     let mut countread: i64 = 0;
     let mut collections = Vec::new();
-    for item in s.db.ordered_master_entries().iter() {
-        if item.value.file_time <= ft {
-            continue;
-        }
+    for item in s.db.entries_after(ft) {
         if countread > take {
             nextread = true;
             break;
         }
-        let Ok(bucket) = s.db.open_read_no_cache(&item.key) else {
+        let Ok(bucket) = s.db.open_read(&item.key) else {
             continue;
         };
         let mut torrents = Map::new();
@@ -183,11 +180,8 @@ pub fn torrents(s: &Server, req: &Request) -> Response {
     }
     let tracker = first_query(&q, &["trackerName", "tracker"]);
     let mut rows: Vec<(String, Torrent)> = Vec::new();
-    'buckets: for item in s.db.ordered_master_entries().iter() {
-        if item.value.file_time <= ft {
-            continue;
-        }
-        let Ok(bucket) = s.db.open_read_no_cache(&item.key) else {
+    'buckets: for item in s.db.entries_after(ft) {
+        let Ok(bucket) = s.db.open_read(&item.key) else {
             continue;
         };
         for (k, t) in bucket {
@@ -263,8 +257,8 @@ fn tracker_allowed_by_config(disabled: &[String], tracker: &str) -> bool {
         .any(|d| equal_fold(d.trim(), tracker.trim()))
 }
 
-/// `filedbKeyPath`: путь бакета всегда в два уровня, как `md5[:2]/md5[2:]`,
-/// какой бы ни был `fdbPathLevels`.
+/// `filedbKeyPath`: путь файла, в котором бакет лежал бы у Go. Самого файла нет, а
+/// поле в ответе осталось.
 fn key_path(key: &str) -> String {
     let h = md5_hex(key);
     format!("{}/{}", &h[..2], &h[2..])

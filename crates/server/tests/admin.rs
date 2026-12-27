@@ -20,7 +20,7 @@ fn server(work: &Path, yaml: &str) -> Arc<Server> {
     std::fs::create_dir_all(data.join("cookie")).unwrap();
     let (cfg, warnings) = ulov_config::parse(yaml);
     assert!(warnings.is_empty(), "{warnings:?}");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let tracks = Arc::new(TracksDb::new(&data));
     let version = VersionInfo {
         version: "dev".into(),

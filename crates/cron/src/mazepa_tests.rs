@@ -314,7 +314,7 @@ async fn env(stub: Stub, gate: LoginGate) -> Env {
     cfg.trackers.mazepa.login.u = "stub-user".into();
     cfg.trackers.mazepa.login.p = "stub pass&=".into();
     cfg.trackers.mazepa.parse_delay = 0;
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), Arc::new(NoFlare));
     let ctx = Arc::new(Ctx::new(cfg, db, fetcher, dir.path()));
     ctx.skip_fixed_pauses();

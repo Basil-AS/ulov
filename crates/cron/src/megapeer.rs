@@ -20,14 +20,13 @@ use ulov_config::TrackerSettings;
 use ulov_fetch::{FetchOptions, decode_cp1251_page};
 use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::{
-    BucketError, Draft, Torrent, as_string, find_by_tracker_id, gostr, merge_torrent, name_to_hash,
-    search_name,
+    Draft, Torrent, as_string, find_by_tracker_id, gostr, merge_torrent, name_to_hash, search_name,
 };
 
 use crate::goregex::re;
 use crate::record::TorrentRecord;
 use crate::text::{first_non_empty, go_replace, html_unescape};
-use crate::{Ctx, ParseResult, ParserLog, Reply, RunFlag, Saved};
+use crate::{CronError, Ctx, ParseResult, ParserLog, Reply, RunFlag, Saved};
 
 const TRACKER: &str = "megapeer";
 /// `browsePageValidMarker`: признак настоящей страницы списка. Перед сайтом
@@ -350,8 +349,8 @@ impl Parser {
 
     /// `saveTorrents`. Раздача, которой нет по адресу, ищется в бакете по
     /// номеру и переезжает на новый адрес. magnet — со страницы раздачи, не
-    /// вышло — `failed`. `Err` — бакет не прочитался.
-    async fn save(&self, items: Vec<Torrent>) -> Result<Saved, BucketError> {
+    /// вышло — `failed`. `Err` — бакет не прочитался или не записался.
+    async fn save(&self, items: Vec<Torrent>) -> Result<Saved, CronError> {
         let cfg = self.ctx.config();
         let plog = ParserLog::new(
             TRACKER,
@@ -371,11 +370,7 @@ impl Parser {
                 continue;
             }
             if !buckets.contains_key(&key) {
-                let db = self.ctx.db.clone();
-                let k = key.clone();
-                let b = tokio::task::spawn_blocking(move || db.open_draft(&k))
-                    .await
-                    .expect("open bucket")?;
+                let b = self.ctx.open_draft(&key).await?;
                 buckets.insert(key.clone(), b);
             }
             let url = as_string(incoming.get("url")).trim().to_string();
@@ -439,15 +434,7 @@ impl Parser {
                 n.updated += 1;
             }
         }
-        let db = self.ctx.db.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            for (key, when) in changed {
-                if let Some(b) = buckets.remove(&key) {
-                    db.save_draft(&key, b, when);
-                }
-            }
-        })
-        .await;
+        self.ctx.save_drafts(buckets, changed).await?;
         Ok(n)
     }
 

@@ -480,10 +480,9 @@ fn state_after(data: &Path) -> Value {
 /// Бакеты базы в виде эталона: адрес сервера и «сейчас» замаскированы, а
 /// собранные обходом Go-map поля отсортированы.
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let mut out = Map::new();
     for key in db.master_entries().into_keys() {
-        let bucket = db.open_read_no_cache(&key).unwrap();
+        let bucket = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&bucket)
             .unwrap()
             .replace(host, "http://HOST");
@@ -575,7 +574,7 @@ async fn matches_go_parser() {
     let host = serve_site(site.clone()).await;
     let (_dir, data) = tmp();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let cron = setup(cfg, db.clone(), &data);
     let start = GoTime::now();
 
@@ -736,7 +735,7 @@ async fn delays_like_go() {
     let (_dir, data) = tmp();
     let mut cfg = config(&host);
     cfg.trackers.subs_please.parse_delay = 400;
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let cron = setup(cfg, db, &data);
     cron.ctx().record_pauses(site.pauses.clone());
     let lines = |op: &'static str, query: &'static str| {

@@ -67,7 +67,7 @@ async fn a_hidden_tracker_is_reported_once() {
     cfg.trackers.anibelka.host = "http://127.0.0.1:1".into();
     cfg.trackers.anibelka.parse_delay = 0;
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), Arc::new(NoFlare));
     let s = Server::new(
         cfg.clone(),

@@ -14,7 +14,6 @@ use std::sync::{Mutex, RwLock};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::bucket::TMP_SUFFIX;
 use crate::{fsutil, go_decode_struct, gojson, lock, read, write};
 
 /// Дорожка — поля `FFStream` из jacred-go. `Serialize` пишет то же, что
@@ -171,7 +170,7 @@ impl TracksDb {
                         b.file_name().to_string_lossy(),
                         c.file_name().to_string_lossy()
                     );
-                    if hash.ends_with(TMP_SUFFIX) {
+                    if hash.ends_with(".tmp") {
                         continue;
                     }
                     loaded.insert(crate::gostr::to_lower(&hash));
@@ -233,7 +232,7 @@ impl TracksDb {
             .ok_or_else(|| invalid(format!("invalid infohash length: {}", infohash.len())))?;
         let body = marshal_model(streams);
         let _writing = lock(&self.writing);
-        fsutil::write_atomic(&path, TMP_SUFFIX, |w| w.write_all(body.as_bytes()))?;
+        fsutil::write_atomic(&path, ".tmp", |w| w.write_all(body.as_bytes()))?;
         write(&self.present).insert(infohash);
         Ok(())
     }

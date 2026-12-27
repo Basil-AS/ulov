@@ -297,7 +297,7 @@ fn setup(host: &str, data: &Path) -> (Arc<Cron>, Arc<Db>) {
     cfg.trackers.anibelka.parse_delay = 0;
     cfg.log_parsers = true;
     cfg.trackers.anibelka.log = true;
-    let db = Arc::new(Db::new(cfg.clone(), data));
+    let db = Arc::new(Db::open(cfg.clone(), data).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), data, Arc::new(NoFlare));
     (Cron::new(cfg, db.clone(), fetcher, data), db)
 }
@@ -483,13 +483,9 @@ async fn matches_go_parser() {
         got.as_object_mut().unwrap().remove("text");
         assert_eq!(got, golden[run], "{run}");
     }
-    let db2 = db.clone();
-    tokio::task::spawn_blocking(move || db2.save_changes_to_file_now().unwrap())
-        .await
-        .unwrap();
     let mut buckets = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(&host, "http://HOST");

@@ -1,4 +1,4 @@
-//! Файловые операции, общие для бакетов, индекса и резервных копий.
+//! Файловые операции.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -20,6 +20,12 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s: OsString = path.as_os_str().to_owned();
     s.push(suffix);
     PathBuf::from(s)
+}
+
+/// Файл — на диск. Открыт на запись, хотя пишет в него не эта функция: иначе Windows
+/// отвечает «Access is denied».
+pub(crate) fn sync(path: &Path) -> io::Result<()> {
+    File::options().write(true).open(path)?.sync_all()
 }
 
 /// Заменяет файл атомарно: пишет `<path><suffix>`, делает fsync и переименовывает
@@ -50,55 +56,20 @@ pub(crate) fn write_atomic(
     result
 }
 
-/// Копирует `src` в `dst` через `<dst>.partial` → fsync → rename (`copyFileAtomic`):
-/// резервная копия, обрезанная падением посреди копирования, хуже отсутствующей.
-pub(crate) fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
-    let mut input = File::open(src)?;
-    write_atomic(dst, ".partial", |w| io::copy(&mut input, w).map(drop))
-}
-
-/// Все файлы под `root` в лексическом порядке, как `filepath.Walk`. Символические
-/// ссылки не раскрываются: ссылка на каталог считается файлом. Ошибка чтения
-/// каталога прерывает обход (`walk_errors = Fail`) или пропускается (`Skip`).
-pub(crate) fn walk_files(
-    root: &Path,
-    on_error: WalkErrors,
-    visit: &mut dyn FnMut(&Path),
-) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(root) {
-        Ok(m) => m,
-        Err(e) => return on_error.handle(e),
-    };
-    if !meta.is_dir() {
+/// Все файлы под `root` в лексическом порядке. Символические ссылки не раскрываются:
+/// ссылка на каталог считается файлом. Недоступное пропускается.
+pub(crate) fn walk_files(root: &Path, visit: &mut dyn FnMut(&Path)) {
+    if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
         visit(root);
-        return Ok(());
+        return;
     }
     let mut entries: Vec<PathBuf> = match fs::read_dir(root) {
-        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
-        Err(e) => return on_error.handle(e),
+        Ok(dir) => dir.filter_map(|e| Some(e.ok()?.path())).collect(),
+        Err(_) => return,
     };
     entries.sort();
     for entry in entries {
-        walk_files(&entry, on_error, visit)?;
-    }
-    Ok(())
-}
-
-/// Что делать с ошибкой чтения при обходе каталога.
-#[derive(Clone, Copy)]
-pub(crate) enum WalkErrors {
-    /// Вернуть ошибку и прекратить обход.
-    Fail,
-    /// Пропустить недоступное и продолжить.
-    Skip,
-}
-
-impl WalkErrors {
-    fn handle(self, e: io::Error) -> io::Result<()> {
-        match self {
-            WalkErrors::Fail => Err(e),
-            WalkErrors::Skip => Ok(()),
-        }
+        walk_files(&entry, visit);
     }
 }
 

@@ -1,58 +1,63 @@
-//! База раздач в каталоге `Data/` — порт `filedb.DB` из jacred-go.
-//!
-//! Сохранённый бакет сначала лежит в памяти среди «несохранённых», а на диск
-//! уходит при `flush_dirty_buckets` (раз в 30 с из фонового цикла и перед
-//! записью индекса). Индекс `masterDb.bz` пишется не чаще раза в 5 минут.
-//!
-//! Осознанное отличие от Go: при записи на диск бакет остаётся среди
-//! несохранённых, пока не записан, и пишется под замком своего ключа. В Go
-//! `FlushDirtyBuckets` сначала забирает весь набор, а потом пишет; читатель в
-//! этом промежутке получает старую версию с диска, а парсер, дописав в неё
-//! строки, затирает новую. Проверено на jacred-go 2026-12-18: 20 прогонов из 20.
+//! База раздач: чтение и запись бакетов — раздач под одним ключом `имя:оригинал`.
+//! Хранение — [`crate::store`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::Duration;
 
 use ulov_config::Config;
 
-use crate::bucket::{self, BucketError};
-use crate::cache::BucketCache;
 use crate::fdblog::FdbLog;
-use crate::fsutil::{self, WalkErrors};
 use crate::fulldetails::{needs_details, update_full_details};
-use crate::gotime::GoTime;
-use crate::index::{self, Index, Key, Master, TorrentInfo};
+use crate::gotime::{self, GoTime};
+use crate::keys::Key;
+use crate::store::{self, Change, DbError, Entry, Store};
 use crate::tracks::{TracksDb, info_hash_from_magnet};
-use crate::value::{self, Bucket};
-use crate::{backup, gotime, keys, lock, read, write};
+use crate::value::{self, Bucket, Torrent};
+use crate::{fsutil, import, lock, read, write};
 
-/// Потоки записи бакетов на диск и меньше скольких бакетов потоку не дают.
-pub(crate) const FLUSH_THREADS: usize = 16;
-const FLUSH_PART: usize = 16;
 /// Число замков на ключи. Ключ попадает в замок по хэшу FNV-1a, как в Go.
 const KEY_SHARDS: usize = 256;
 
-/// Индекс пишется на диск не чаще, чем раз в этот промежуток (`masterDbSaveInterval`).
-const MASTER_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Когда ключ менялся. `file_time` — то же время в FILETIME: по нему идёт
+/// синхронизация.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TorrentInfo {
+    pub update_time: GoTime,
+    pub file_time: i64,
+}
 
-/// Ключ индекса и его запись.
+impl TorrentInfo {
+    fn at(file_time: i64) -> TorrentInfo {
+        TorrentInfo {
+            update_time: gotime::from_file_time_utc(file_time),
+            file_time,
+        }
+    }
+}
+
+/// Ключ и время его изменения.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MasterEntry {
     pub key: Key,
     pub value: TorrentInfo,
 }
 
-/// Замок ключа, взятый [`Db::open_read_or_empty_locked`]. Пока он держится,
-/// бакет этого ключа никто другой не сохранит и не запишет на диск.
+impl From<Entry> for MasterEntry {
+    fn from(e: Entry) -> MasterEntry {
+        MasterEntry {
+            key: e.key,
+            value: TorrentInfo::at(e.updated),
+        }
+    }
+}
+
+/// Замок ключа, взятый [`Db::open_locked`]. Пока он держится, раздачи этого ключа
+/// никто другой не сохранит.
 ///
-/// С замком на руках нельзя вызывать `save_bucket`, `flush_dirty_buckets` и
-/// `save_changes_to_file*` — они берут замки ключей сами, и поток заблокирует
-/// сам себя. Сохраняйте через [`Db::save_bucket_locked`], а индекс пишите после
-/// того, как замок отпущен.
+/// С замком на руках сохраняйте через [`Db::save_bucket_locked`]: `save_bucket` и
+/// `save_draft` берут замок сами, и поток заблокирует сам себя.
 pub struct KeyGuard<'a> {
     shard: usize,
     _guard: MutexGuard<'a, ()>,
@@ -61,20 +66,10 @@ pub struct KeyGuard<'a> {
 pub struct Db {
     data_dir: PathBuf,
     config: RwLock<Arc<Config>>,
-    index: RwLock<Index>,
-    /// В индексе есть изменения, которых нет в `masterDb.bz`.
-    index_dirty: AtomicBool,
-    /// Когда индекс последний раз записан, наносекунды Unix; 0 — ещё не писался.
-    last_saved: AtomicI64,
-    save_lock: Mutex<()>,
+    pub(crate) store: Store,
     shards: Box<[Mutex<()>]>,
-    /// Сколько раз менялись бакеты каждой группы замков ([`Db::bucket_changed`]).
-    changes: Box<[AtomicU64]>,
-    /// Сохранённые, но ещё не записанные на диск бакеты.
-    pub(crate) dirty: RwLock<HashMap<String, Arc<Bucket>>>,
-    ordered: RwLock<Option<(u64, Arc<[MasterEntry]>)>>,
-    ordered_build: Mutex<()>,
-    pub(crate) cache: BucketCache,
+    /// Есть записанное, но ещё не перенесённое из журнала в базу.
+    written: AtomicBool,
     /// Дорожки для озвучек в [`update_full_details`] (`SetFFProbeLookup`).
     tracks: RwLock<Option<Arc<TracksDb>>>,
     /// Журнал изменений (`logFdb`); заводится при создании базы, как в Go, и
@@ -91,21 +86,32 @@ fn shard_of(key: &str) -> usize {
     h as usize % KEY_SHARDS
 }
 
-fn now_nanos() -> i64 {
-    GoTime::now().unix_nanos() as i64
+/// Ошибка чтения там, где ответить нечем: в журнал, а итог пустой.
+pub(crate) fn or_empty<T: Default>(r: Result<T, DbError>) -> T {
+    r.unwrap_or_else(|e| {
+        tracing::error!("{e}");
+        T::default()
+    })
 }
 
-fn has_suffix(path: &Path, suffix: &str) -> bool {
-    path.as_os_str()
-        .as_encoded_bytes()
-        .ends_with(suffix.as_bytes())
+/// Все записи бакета — новые версии.
+pub(crate) fn whole(bucket: &Bucket) -> BTreeMap<&str, Change<'_>> {
+    bucket
+        .iter()
+        .map(|(url, t)| (url.as_str(), Change::Set(t.as_deref())))
+        .collect()
 }
 
 impl Db {
-    /// База в каталоге `data_dir` (обычно `Data`). Индекс пуст, пока не вызван
-    /// [`Db::rebuild_indexes`].
-    pub fn new(config: Config, data_dir: impl Into<PathBuf>) -> Db {
+    /// Открывает базу в каталоге `data_dir` (обычно `Data`). Базы ещё нет, а файлы
+    /// старой есть — сначала переносит их; на большой базе это минуты.
+    pub fn open(config: Config, data_dir: impl Into<PathBuf>) -> Result<Db, DbError> {
         let data_dir: PathBuf = data_dir.into();
+        fsutil::create_dir_all(&data_dir)?;
+        let path = data_dir.join(store::FILE);
+        if !path.exists() && import::has_old_files(&data_dir) {
+            import::run(&data_dir, &path)?;
+        }
         let fdb_log = config.log_fdb.then(|| {
             FdbLog::new(
                 data_dir.join("log"),
@@ -114,22 +120,20 @@ impl Db {
                 config.log_fdb_max_files,
             )
         });
-        Db {
+        Ok(Db {
+            store: Store::open(&path)?,
             data_dir,
             config: RwLock::new(Arc::new(config)),
-            index: RwLock::default(),
-            index_dirty: AtomicBool::new(false),
-            last_saved: AtomicI64::new(0),
-            save_lock: Mutex::new(()),
             shards: (0..KEY_SHARDS).map(|_| Mutex::new(())).collect(),
-            changes: (0..KEY_SHARDS).map(|_| AtomicU64::new(0)).collect(),
-            dirty: RwLock::default(),
-            ordered: RwLock::new(None),
-            ordered_build: Mutex::new(()),
-            cache: BucketCache::default(),
+            written: AtomicBool::new(false),
             tracks: RwLock::new(None),
             fdb_log,
-        }
+        })
+    }
+
+    /// Что испорчено в самом файле базы (`PRAGMA quick_check`); пусто — он цел.
+    pub fn check(&self) -> Result<Vec<String>, DbError> {
+        self.store.check()
     }
 
     /// Сведения о дорожках, из которых [`Db::save_bucket`] берёт озвучки по
@@ -138,10 +142,10 @@ impl Db {
         *write(&self.tracks) = Some(tracks);
     }
 
-    /// `prepareBucketDetails`: вычисляемые поля для всех записей бакета.
-    pub(crate) fn prepare_bucket_details(&self, bucket: &mut Bucket) {
+    /// Вычисляемые поля записей (`prepareBucketDetails`).
+    pub(crate) fn prepare_details<'a>(&self, records: impl Iterator<Item = &'a mut Arc<Torrent>>) {
         let tracks = read(&self.tracks).clone();
-        for t in bucket.values_mut().flatten() {
+        for t in records {
             // Запись, в которой нечего менять, остаётся общей с другими копиями бакета.
             if needs_details(t) {
                 update_full_details(Arc::make_mut(t), tracks.as_deref());
@@ -167,95 +171,28 @@ impl Db {
         lock(&self.shards[shard_of(key)])
     }
 
-    /// Новая версия бакета уже в базе: копия в кэше больше не годится, а черновик,
-    /// начатый раньше, сверится с ней. Только под замком ключа.
-    pub(crate) fn bucket_changed(&self, key: &str, path: &Path) {
-        self.cache.invalidate(path);
-        self.changes[shard_of(key)].fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Счётчик изменений для ключа. Другие ключи той же группы его тоже двигают,
-    /// поэтому прежнее значение — «бакет точно не менялся», а новое — «мог».
-    /// Брать до чтения бакета.
-    pub(crate) fn changes_of(&self, key: &str) -> u64 {
-        self.changes[shard_of(key)].load(Ordering::SeqCst)
-    }
-
-    /// Путь к файлу бакета (`PathDb`).
-    pub fn path_db(&self, key: &str) -> PathBuf {
-        keys::bucket_path(&self.data_dir, self.config().fdb_path_levels, key)
-    }
-
-    /// Настройки кэша бакетов, если он включён: (срок, предел, сколько выбрасывать).
-    fn cache_settings(&self) -> Option<(Duration, i64, i64)> {
-        let cfg = self.config();
-        let ec = &cfg.evercache;
-        (ec.enable && ec.valid_hour > 0).then(|| {
-            (
-                Duration::from_secs(ec.valid_hour as u64 * 3600),
-                ec.max_open_write_task,
-                ec.drop_cache_take,
-            )
-        })
+    /// Замки двух ключей сразу; всегда в одном порядке, чтобы два потока не ждали
+    /// друг друга.
+    pub(crate) fn lock_keys(&self, a: &str, b: &str) -> Vec<MutexGuard<'_, ()>> {
+        let mut shards = vec![shard_of(a), shard_of(b)];
+        shards.sort_unstable();
+        shards.dedup();
+        shards.into_iter().map(|n| lock(&self.shards[n])).collect()
     }
 
     // ------------------------------------------------------------ чтение
 
-    /// Бакет по ключу: несохранённая версия, иначе кэш, иначе файл (`OpenRead`).
-    pub fn open_read(&self, key: &str) -> Result<Bucket, BucketError> {
-        // Эпоху берём до проверки несохранённых: см. cache.rs.
-        let epoch = self.cache.epoch();
-        if let Some(b) = read(&self.dirty).get(key) {
-            return Ok((**b).clone());
-        }
-        let path = self.path_db(key);
-        let settings = self.cache_settings();
-        if let Some((ttl, ..)) = settings
-            && let Some(b) = self.cache.get(&path, ttl)
-        {
-            return Ok((*b).clone());
-        }
-        let bucket = bucket::read_bucket_file(&path)?;
-        if let Some((_, max, take)) = settings {
-            self.cache
-                .put_if_unchanged(&path, Arc::new(bucket.clone()), epoch, max, take);
-        }
-        Ok(bucket)
+    /// Раздачи ключа; ключа нет — пустой бакет. Испорченная запись пропускается.
+    pub fn open_read(&self, key: &str) -> Result<Bucket, DbError> {
+        self.store.bucket(key)
     }
 
-    /// Бакет без кэша — для полных обходов, которым кэш только мешает (`OpenReadNoCache`).
-    pub fn open_read_no_cache(&self, key: &str) -> Result<Bucket, BucketError> {
-        if let Some(b) = read(&self.dirty).get(key) {
-            return Ok((**b).clone());
-        }
-        bucket::read_bucket_file(&self.path_db(key))
-    }
-
-    /// Бакет для дописывания (`OpenReadOrEmpty`): нет файла — пустой бакет;
-    /// файл испорчен — он уходит в карантин (`<путь>.corrupt`), и бакет пустой.
-    /// Без карантина парсер навсегда застревал бы на странице, сохранение которой
-    /// каждый раз падает на одном и том же бакете.
-    pub fn open_read_or_empty(&self, key: &str) -> Result<Bucket, BucketError> {
-        match self.open_read(key) {
-            Ok(b) => Ok(b),
-            Err(e) if e.is_not_found() => Ok(Bucket::new()),
-            Err(e) if e.is_corrupt() => {
-                bucket::quarantine(e.path(), &e);
-                Ok(Bucket::new())
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// То же, что [`Db::open_read_or_empty`], но под замком ключа, который
-    /// держится до конца жизни [`KeyGuard`] (`OpenReadOrEmptyLocked`).
-    pub fn open_read_or_empty_locked(
-        &self,
-        key: &str,
-    ) -> Result<(Bucket, KeyGuard<'_>), BucketError> {
+    /// То же под замком ключа, который держится до конца жизни [`KeyGuard`]: для
+    /// тех, кто читает бакет, меняет и сохраняет целиком.
+    pub fn open_locked(&self, key: &str) -> Result<(Bucket, KeyGuard<'_>), DbError> {
         let shard = shard_of(key);
         let guard = lock(&self.shards[shard]);
-        let bucket = self.open_read_or_empty(key)?;
+        let bucket = self.open_read(key)?;
         Ok((
             bucket,
             KeyGuard {
@@ -265,18 +202,42 @@ impl Db {
         ))
     }
 
+    /// Все бакеты, кроме нечитаемых, порциями: база целиком в памяти не нужна.
+    /// Записанное за время обхода в него может попасть, а может и нет.
+    pub fn buckets(&self) -> impl Iterator<Item = (MasterEntry, Bucket)> + '_ {
+        /// Имён в порции.
+        const PORTION: i64 = 200;
+        let last = or_empty(self.store.last_name());
+        (0..last).step_by(PORTION as usize).flat_map(move |from| {
+            let portion = or_empty(self.store.portion(from, from + PORTION));
+            portion
+                .into_iter()
+                .filter_map(|(entry, bucket)| match bucket {
+                    Ok(bucket) => Some((entry.into(), bucket)),
+                    Err(e) => {
+                        tracing::warn!("{}: {e}", entry.key);
+                        None
+                    }
+                })
+        })
+    }
+
     // ------------------------------------------------------------ запись
 
-    /// Сохраняет бакет: в память и в индекс; на диск он уйдёт при следующем
-    /// `flush_dirty_buckets`. Пустой бакет пишется сразу и убирается из индекса.
-    /// `updated_at` — время для индекса; нулевое время Go значит «сейчас».
+    /// Заменяет раздачи ключа. Пустой бакет — ключ исчезает. `updated_at` — время
+    /// ключа; нулевое время Go значит «сейчас».
     ///
     /// Перед этим, ещё без замка, записям считаются качество, озвучки, сезоны
     /// и размер ([`update_full_details`]), как в Go-шном `SaveBucket`.
-    pub fn save_bucket(&self, key: &str, mut bucket: Bucket, updated_at: GoTime) {
-        self.prepare_bucket_details(&mut bucket);
-        let _guard = lock(&self.shards[shard_of(key)]);
-        self.save_bucket_internal(key, bucket, updated_at);
+    pub fn save_bucket(
+        &self,
+        key: &str,
+        mut bucket: Bucket,
+        updated_at: GoTime,
+    ) -> Result<(), DbError> {
+        self.prepare_details(bucket.values_mut().flatten());
+        let _guard = self.lock_key(key);
+        self.save(key, &whole(&bucket), true, Some(updated_at))
     }
 
     /// [`Db::save_bucket`] под уже взятым замком (`SaveBucketUnlocked`).
@@ -289,78 +250,60 @@ impl Db {
         key: &str,
         mut bucket: Bucket,
         updated_at: GoTime,
-    ) {
-        self.prepare_bucket_details(&mut bucket);
+    ) -> Result<(), DbError> {
+        self.prepare_details(bucket.values_mut().flatten());
         assert_eq!(
             guard.shard,
             shard_of(key),
             "KeyGuard взят для ключа из другой группы замков: {key}"
         );
-        self.save_bucket_internal(key, bucket, updated_at);
+        self.save(key, &whole(&bucket), true, Some(updated_at))
     }
 
-    pub(crate) fn save_bucket_internal(&self, key: &str, bucket: Bucket, updated_at: GoTime) {
+    /// Меняет раздачи ключа; `replace` — остальные удаляет. `updated_at` — `None`,
+    /// если время ключа прежнее. Только под замком ключа.
+    pub(crate) fn save(
+        &self,
+        key: &str,
+        changes: &BTreeMap<&str, Change<'_>>,
+        replace: bool,
+        updated_at: Option<GoTime>,
+    ) -> Result<(), DbError> {
         if key.trim().is_empty() {
-            return;
+            return Ok(());
         }
-        let updated_at = if updated_at == gotime::ZERO {
-            GoTime::now()
-        } else {
-            updated_at
-        };
-        if let Some(log) = &self.fdb_log {
-            // Прежняя версия — как её видит читатель; не читается — пустая.
-            let old = self.open_read(key).unwrap_or_default();
-            log.log_bucket_changes(key, &old, &bucket);
+        let updated = updated_at.map(|at| {
+            let at = if at.is_zero() { GoTime::now() } else { at };
+            gotime::to_file_time_utc(at)
+        });
+        let old = self.fdb_log.as_ref().map(|log| {
+            // Прежняя версия не читается — пустая.
+            (log, self.open_read(key).unwrap_or_default())
+        });
+        self.store.save(key, changes, replace, updated)?;
+        self.written.store(true, Ordering::SeqCst);
+        if let Some((log, old)) = old {
+            log.log_bucket_changes(key, &old, &self.open_read(key)?);
         }
-        let path = self.path_db(key);
-        if bucket.is_empty() {
-            if let Err(e) = bucket::write_bucket_file(&path, &bucket) {
-                tracing::warn!("filedb: write empty bucket {}: {e}", path.display());
-            }
-            write(&self.dirty).remove(key);
-            self.bucket_changed(key, &path);
-            let mut idx = write(&self.index);
-            idx.remove(key);
-            self.index_dirty.store(true, Ordering::SeqCst);
-            return;
-        }
-        self.put_pending(key, &path, bucket);
-        let mut idx = write(&self.index);
-        idx.upsert(key, TorrentInfo::at(updated_at));
-        self.index_dirty.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
-    /// Кладёт новую версию бакета к несохранённым; индекс не трогает. Только под
-    /// замком ключа.
-    fn put_pending(&self, key: &str, path: &Path, bucket: Bucket) {
-        write(&self.dirty).insert(key.to_owned(), Arc::new(bucket));
-        // После вставки в несохранённые — иначе читатель успеет положить в кэш старую версию.
-        self.bucket_changed(key, path);
-    }
-
-    /// Число попыток анализа дорожек (`ffprobe_tryingdata`) у записи `url` бакета
+    /// Число попыток анализа дорожек (`ffprobe_tryingdata`) у записи `url` ключа
     /// `key` — вместо Go-шного `UpdateTorrentFfprobeInfo`. `false` — менять
     /// нечего: записи уже нет, в ней другая раздача (не `infohash`) или число то же.
     ///
-    /// Осознанные отличия от Go:
-    /// - Меняется последняя версия бакета, под замком ключа. Go читает и пишет
-    ///   файл без замка: правка парсера, попавшая между чтением и записью,
-    ///   пропадает. А если у бакета есть несохранённая версия или копия в кэше,
-    ///   пропадает само число: на диск следом уходит несохранённая версия.
-    /// - `updateTime` записи и время бакета в индексе прежние. Go ставит «сейчас»,
-    ///   и каждая неудача поднимала бы старую раздачу в ленте Torznab и отдавала
-    ///   бы её клиентам `/sync`.
-    /// - Индекс не пишется на диск после каждой попытки.
+    /// Осознанное отличие от Go: `updateTime` записи и время ключа прежние. Go
+    /// ставит «сейчас», и каждая неудача поднимала бы старую раздачу в ленте
+    /// Torznab и отдавала бы её клиентам `/sync`.
     pub fn set_ffprobe_attempt(
         &self,
         key: &str,
         url: &str,
         infohash: &str,
         attempt: i64,
-    ) -> Result<bool, BucketError> {
+    ) -> Result<bool, DbError> {
         let _guard = self.lock_key(key);
-        let mut bucket = self.open_read_no_cache(key)?;
+        let mut bucket = self.open_read(key)?;
         let Some(Some(t)) = bucket.get_mut(url) else {
             return Ok(false);
         };
@@ -370,211 +313,28 @@ impl Db {
         {
             return Ok(false);
         }
-        Arc::make_mut(t).insert("ffprobe_tryingdata".into(), attempt.into());
-        self.put_pending(key, &self.path_db(key), bucket);
+        let t = Arc::make_mut(t);
+        t.insert("ffprobe_tryingdata".into(), attempt.into());
+        let change = BTreeMap::from([(url, Change::Set(Some(t)))]);
+        self.save(key, &change, false, None)?;
         Ok(true)
     }
 
-    /// Пишет несохранённые бакеты на диск; возвращает, сколько записано
-    /// (`FlushDirtyBuckets`). Бакет, который не удалось записать, остаётся в памяти.
-    pub fn flush_dirty_buckets(&self) -> usize {
-        let keys: Vec<String> = read(&self.dirty).keys().cloned().collect();
-        // Время уходит на `fsync`, а не на процессор: одновременные записи
-        // файловая система подтверждает вместе.
-        let part = keys.len().div_ceil(FLUSH_THREADS).max(FLUSH_PART);
-        if keys.len() <= part {
-            return self.flush_keys(&keys);
-        }
-        std::thread::scope(|scope| {
-            let parts: Vec<_> = keys
-                .chunks(part)
-                .map(|keys| scope.spawn(|| self.flush_keys(keys)))
-                .collect();
-            parts
-                .into_iter()
-                .map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                .sum()
-        })
-    }
-
-    fn flush_keys(&self, keys: &[String]) -> usize {
-        let mut flushed = 0;
-        for key in keys {
-            let _guard = lock(&self.shards[shard_of(key)]);
-            // Под замком ключа эта версия — последняя: сохранить новую сейчас никто не может.
-            let Some(bucket) = read(&self.dirty).get(key).cloned() else {
-                continue;
-            };
-            match bucket::write_bucket_file(&self.path_db(key), &bucket) {
-                Ok(()) => {
-                    write(&self.dirty).remove(key);
-                    flushed += 1;
-                }
-                Err(e) => tracing::warn!("filedb: flush error key={key}: {e}"),
+    /// Переносит записанное из журнала в базу: отключение питания его уже не
+    /// тронет. Раз в 30 с из фонового цикла и при остановке.
+    pub fn checkpoint(&self) -> Result<(), DbError> {
+        if self.written.swap(false, Ordering::SeqCst) {
+            self.store.checkpoint()?;
+            if let Some(log) = &self.fdb_log {
+                log.cleanup();
             }
         }
-        flushed
-    }
-
-    /// Сколько бакетов ждут записи на диск (`DirtyCount`).
-    pub fn dirty_count(&self) -> usize {
-        read(&self.dirty).len()
-    }
-
-    /// Сколько записей в бакетах, которые ждут записи на диск.
-    pub fn dirty_records(&self) -> usize {
-        read(&self.dirty).values().map(|b| b.len()).sum()
-    }
-
-    // ------------------------------------------------------------ индекс
-
-    /// Загружает индекс из `masterDb.bz`, а если его нет, он пуст или не
-    /// читается — собирает по всем бакетам в `Data/fdb` (`RebuildIndexes`).
-    /// Значения FILETIME от эпохи C# (больше 2e17) переводятся к эпохе Windows.
-    ///
-    /// Заменяет индекс в памяти тем, что на диске: всё, что сохранено после
-    /// последней записи `masterDb.bz`, из индекса пропадёт. Вызывайте при запуске,
-    /// а не посреди работы (Go-шный `lostfilm.Stats` так делает и теряет ключи).
-    pub fn rebuild_indexes(&self) -> io::Result<()> {
-        let master_path = self.data_dir.join("masterDb.bz");
-        let mut master = HashMap::new();
-        if master_path.exists() {
-            match index::read_master_db(&master_path) {
-                Ok(mut loaded) if !loaded.is_empty() => {
-                    const DOTNET_TO_WINDOWS: i64 = 504_911_232_000_000_000;
-                    const THRESHOLD: i64 = 200_000_000_000_000_000;
-                    for info in loaded.values_mut() {
-                        if info.file_time > THRESHOLD {
-                            info.file_time -= DOTNET_TO_WINDOWS;
-                        }
-                    }
-                    master = loaded;
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("filedb: {}: {e}", master_path.display()),
-            }
-        }
-        if master.is_empty() {
-            tracing::warn!(
-                "filedb: masterDb.bz missing or corrupt, rebuilding from .gz files (may take minutes)..."
-            );
-            let mut rebuilt = Master::new();
-            fsutil::walk_files(&self.data_dir.join("fdb"), WalkErrors::Fail, &mut |path| {
-                // Недописанный бакет: его записи посчитались бы второй раз под путём,
-                // на который не указывает ни один ключ.
-                if has_suffix(path, bucket::TMP_SUFFIX) {
-                    return;
-                }
-                let Ok(b) = bucket::read_bucket_file(path) else {
-                    return;
-                };
-                for t in b.values().flatten() {
-                    let key = value::torrent_key(t);
-                    if key == ":" {
-                        continue;
-                    }
-                    let key = Key::from(key);
-                    let info = TorrentInfo::at(value::torrent_time(t, "updateTime"));
-                    match rebuilt.get(&key) {
-                        Some(prev) if info.update_time <= prev.update_time => {}
-                        _ => {
-                            rebuilt.insert(key, info);
-                        }
-                    }
-                }
-            })?;
-            master = rebuilt;
-        }
-        let mut fresh = Index::from_master(master);
-        let mut idx = write(&self.index);
-        fresh.version = idx.version + 1;
-        *idx = fresh;
         Ok(())
     }
 
-    /// Возвращает в индекс бакеты, файлы которых есть, а ключей нет; отдаёт их
-    /// число. Go этого не делает. Индекс пишется раз в 5 минут, бакеты — раз в
-    /// 30 с, и после убитого процесса новые бакеты остаются без ключа: поиск их
-    /// не видит, а раздача без изменений не сохраняется снова.
-    ///
-    /// Ключ берётся из записей и должен давать этот же путь. Иначе это не
-    /// потеря, а старый файл, раздачи которого лежат под другим ключом. Время
-    /// ключа — сейчас: клиенты `/sync` этих раздач ещё не получали.
-    ///
-    /// Вызывается при запуске, после [`Db::rebuild_indexes`].
-    pub fn recover_lost_buckets(&self) -> io::Result<usize> {
-        let known: HashSet<u128> = read(&self.index)
-            .master
-            .keys()
-            .map(|k| keys::md5_number(k))
-            .collect();
-        let mut lost = Vec::new();
-        fsutil::walk_files(&self.data_dir.join("fdb"), WalkErrors::Skip, &mut |path| {
-            if keys::md5_from_path(path).is_none_or(|md5| known.contains(&md5)) {
-                return;
-            }
-            let Ok(bucket) = bucket::read_bucket_file(path) else {
-                return;
-            };
-            let key = bucket
-                .values()
-                .flatten()
-                .map(|t| value::torrent_key(t))
-                .find(|key| key != ":" && self.path_db(key) == path);
-            lost.extend(key);
-        })?;
-        let mut idx = write(&self.index);
-        for key in &lost {
-            idx.upsert(key, TorrentInfo::at(GoTime::now()));
-        }
-        if !lost.is_empty() {
-            self.index_dirty.store(true, Ordering::SeqCst);
-        }
-        Ok(lost.len())
-    }
-
-    /// Пишет индекс, если в нём есть изменения и с прошлой записи прошло
-    /// 5 минут (`SaveChangesToFile`).
-    pub fn save_changes_to_file(&self) -> io::Result<()> {
-        if !self.index_dirty.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let since = now_nanos().saturating_sub(self.last_saved.load(Ordering::SeqCst));
-        if since < MASTER_SAVE_INTERVAL.as_nanos() as i64 {
-            return Ok(());
-        }
-        self.do_save()
-    }
-
-    /// Пишет несохранённые бакеты и индекс сразу (`SaveChangesToFileNow`): при
-    /// запуске, остановке и после служебных операций.
-    pub fn save_changes_to_file_now(&self) -> io::Result<()> {
-        self.do_save()
-    }
-
-    fn do_save(&self) -> io::Result<()> {
-        let _save = lock(&self.save_lock);
-        self.flush_dirty_buckets();
-        let (version, master) = {
-            let idx = read(&self.index);
-            (idx.version, idx.master.clone())
-        };
-        let path = self.data_dir.join("masterDb.bz");
-        index::write_master_db(&path, &master)?;
-        drop(master);
-        {
-            // Пока индекс писался, его могли изменить — тогда он всё ещё не сохранён.
-            let idx = read(&self.index);
-            self.index_dirty
-                .store(idx.version != version, Ordering::SeqCst);
-        }
-        self.last_saved.store(now_nanos(), Ordering::SeqCst);
-        backup::daily_backup(&self.data_dir, &path);
-        // У Go — в отдельной горутине; удаление старых файлов недолгое.
-        if let Some(log) = &self.fdb_log {
-            log.cleanup();
-        }
-        Ok(())
+    /// Словарь для сжатия, если базе он уже нужен.
+    pub fn train_dictionary(&self) -> Result<bool, DbError> {
+        self.store.train()
     }
 
     /// Буфер журнала изменений на диск (`FlushFdbLog`).
@@ -591,161 +351,92 @@ impl Db {
         }
     }
 
-    /// Шаг фонового цикла (раз в 30 с): записать бакеты и, если пора, индекс.
-    /// Нужен и без синхронизации — иначе локальные парсеры теряют индекс.
-    pub fn persist_pending_changes(&self) {
-        let n = self.flush_dirty_buckets();
-        if n > 0 {
-            tracing::info!("filedb: flushed {n} dirty buckets");
-        }
-        if let Err(e) = self.save_changes_to_file() {
-            tracing::warn!("filedb: periodic index save failed: {e}");
-        }
-    }
+    // ------------------------------------------------------------ ключи
 
-    /// Убирает ключ из индекса, не трогая файл бакета (`RemoveKeyFromMasterDb`).
-    pub fn remove_key_from_master_db(&self, key: &str) {
-        let mut idx = write(&self.index);
-        idx.remove(key);
-        self.index_dirty.store(true, Ordering::SeqCst);
-    }
-
-    /// Есть ли ключ в индексе (`masterDb.ContainsKey` C#-версии).
+    /// Есть ли ключ в базе (`masterDb.ContainsKey` C#-версии).
     pub fn has_key(&self, key: &str) -> bool {
-        read(&self.index).master.contains_key(key)
+        or_empty(self.store.updated(key)).is_some()
     }
 
-    /// Время бакета в индексе; нулевое — ключа нет.
-    pub(crate) fn index_time(&self, key: &str) -> GoTime {
-        read(&self.index)
-            .master
-            .get(key)
-            .map_or(gotime::ZERO, |info| info.update_time)
+    /// Время изменения ключа; нулевое — ключа нет.
+    pub(crate) fn key_time(&self, key: &str) -> GoTime {
+        or_empty(self.store.updated(key)).map_or(gotime::ZERO, gotime::from_file_time_utc)
     }
 
-    /// Сколько ключей в индексе.
+    /// Сколько ключей в базе.
     pub fn key_count(&self) -> usize {
-        read(&self.index).master.len()
+        or_empty(self.store.key_count())
     }
 
-    /// Копия индекса (`MasterEntries`): на большой базе — сотни мегабайт, нужна
-    /// только тестам и проверкам.
+    /// Ключи по порядку.
+    pub fn sorted_master_keys(&self) -> Vec<Key> {
+        let entries = or_empty(self.store.sorted_entries());
+        entries.into_iter().map(|e| e.key).collect()
+    }
+
+    /// Все ключи и время их изменения: нужны только тестам и проверкам.
     pub fn master_entries(&self) -> HashMap<String, TorrentInfo> {
-        read(&self.index)
-            .master
-            .iter()
-            .map(|(k, v)| (k.to_string(), *v))
+        or_empty(self.store.sorted_entries())
+            .into_iter()
+            .map(|e| (e.key.to_string(), TorrentInfo::at(e.updated)))
             .collect()
     }
 
-    /// Ключи индекса, для которых `keep` истинно, в произвольном порядке. Не
-    /// копирует индекс целиком, в отличие от `MasterEntries` в Go.
-    pub fn master_keys_where(&self, keep: impl Fn(&str) -> bool) -> Vec<Key> {
-        read(&self.index)
-            .master
-            .keys()
-            .filter(|k| keep(k))
-            .cloned()
-            .collect()
-    }
-
-    /// То же вместе с временем обновления ключа.
-    pub fn master_entries_where(&self, keep: impl Fn(&str) -> bool) -> Vec<(Key, GoTime)> {
-        read(&self.index)
-            .master
-            .iter()
-            .filter(|(k, _)| keep(k))
-            .map(|(k, v)| (k.clone(), v.update_time))
-            .collect()
-    }
-
-    /// Все записи индекса в произвольном порядке — для полных обходов, где
-    /// порядок не нужен (`UnorderedMasterEntries`).
-    pub fn unordered_master_entries(&self) -> Vec<MasterEntry> {
-        read(&self.index)
-            .master
-            .iter()
-            .map(|(k, v)| MasterEntry {
-                key: k.clone(),
-                value: *v,
-            })
-            .collect()
-    }
-
-    /// Индекс, отсортированный по FILETIME, затем по ключу (`OrderedMasterEntries`).
-    /// Отдаёт кэш, даже если он отстал: обновляет его фоновый цикл раз в 10 минут.
-    pub fn ordered_master_entries(&self) -> Arc<[MasterEntry]> {
-        if let Some((_, entries)) = &*read(&self.ordered)
-            && !entries.is_empty()
-        {
-            return Arc::clone(entries);
-        }
-        self.rebuild_ordered_cache()
-    }
-
-    /// Пересортировывает индекс, если он изменился с прошлой сортировки.
-    pub fn rebuild_ordered_cache(&self) -> Arc<[MasterEntry]> {
-        let _build = lock(&self.ordered_build);
-        let (version, mut out) = {
-            let idx = read(&self.index);
-            if let Some((v, entries)) = &*read(&self.ordered)
-                && *v == idx.version
-            {
-                return Arc::clone(entries);
-            }
-            let out: Vec<MasterEntry> = idx
-                .master
-                .iter()
-                .map(|(k, v)| MasterEntry {
-                    key: k.clone(),
-                    value: *v,
-                })
-                .collect();
-            (idx.version, out)
+    /// Ключи, изменённые позже `file_time`, от старых к новым (`OrderedMasterEntries`).
+    pub fn entries_after(&self, file_time: i64) -> impl Iterator<Item = MasterEntry> + '_ {
+        /// Ключей за один запрос.
+        const PAGE: usize = 500;
+        // За последним возможным ключом с этим временем.
+        let mut last = Entry {
+            key: "\u{10ffff}".into(),
+            updated: file_time,
         };
-        out.sort_unstable_by(|a, b| {
-            a.value
-                .file_time
-                .cmp(&b.value.file_time)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        let entries: Arc<[MasterEntry]> = out.into();
-        *write(&self.ordered) = Some((version, Arc::clone(&entries)));
-        entries
+        let mut page = Vec::new().into_iter();
+        std::iter::from_fn(move || {
+            if page.as_slice().is_empty() {
+                page = or_empty(self.store.entries_after(&last, PAGE)).into_iter();
+                last = page.as_slice().last()?.clone();
+            }
+            page.next().map(MasterEntry::from)
+        })
     }
 
-    /// Копия быстрого индекса: часть ключа → ключи (`FastDB`).
-    pub fn fast_db(&self) -> BTreeMap<String, Vec<String>> {
-        let copy = |keys: &index::Keys| keys.as_slice().iter().map(|k| k.to_string()).collect();
-        read(&self.index)
-            .fast
+    /// До `limit` ключей, изменённых последними, от новых к старым.
+    pub(crate) fn newest_entries(&self, limit: usize) -> Vec<MasterEntry> {
+        let entries = or_empty(self.store.newest_entries(limit));
+        entries.into_iter().map(MasterEntry::from).collect()
+    }
+
+    /// Ключи, в которых есть хоть один из `terms`, без порядка.
+    pub(crate) fn entries_with(&self, terms: &[&str]) -> Vec<MasterEntry> {
+        let mut seen = HashSet::new();
+        terms
             .iter()
-            .map(|(part, keys)| (part.as_str().to_owned(), copy(keys)))
+            .filter(|term| !term.is_empty())
+            .flat_map(|term| or_empty(self.store.entries_with(term, 0)))
+            .filter(|e| seen.insert(e.key.clone()))
+            .map(MasterEntry::from)
             .collect()
     }
 
-    /// Ключи бакетов, у которых часть ключа совпадает с одним из `terms`
-    /// (`matchingShardKeys`). При `partial` добавляются и части, которые
+    /// Ключи, у которых половина совпадает с одним из `terms`
+    /// (`matchingShardKeys`). При `partial` добавляются и половины, которые
     /// начинаются с термина, а затем содержащие его. `limit` ограничивает
-    /// только неточный подбор; 0 — без ограничения. Отличие от Go: части
+    /// только неточный подбор; 0 — без ограничения. Отличие от Go: половины
     /// перебираются по алфавиту, а не в порядке обхода карты, поэтому при
     /// лимите набор ключей не случаен.
-    pub fn matching_shard_keys(&self, terms: &[&str], partial: bool, limit: usize) -> HashSet<Key> {
-        let idx = read(&self.index);
-        let mut out = HashSet::new();
-        let add = |out: &mut HashSet<Key>, keys: &index::Keys| {
-            for k in keys.as_slice() {
-                if limit > 0 && out.len() >= limit {
-                    return;
-                }
-                out.insert(k.clone());
-            }
-        };
-        // Точные совпадения — всегда, до того как неточный подбор потратит лимит.
-        for term in terms.iter().filter(|t| !t.is_empty()) {
-            if let Some(keys) = idx.fast.get(*term) {
-                add(&mut out, keys);
-            }
+    pub fn matching_shard_keys(
+        &self,
+        terms: &[&str],
+        partial: bool,
+        limit: usize,
+    ) -> BTreeSet<Key> {
+        let terms: Vec<&str> = terms.iter().copied().filter(|t| !t.is_empty()).collect();
+        let mut out = BTreeSet::new();
+        // Точные совпадения — первыми, до того как неточный подбор потратит лимит.
+        for term in &terms {
+            let exact = or_empty(self.store.entries_with_part(term));
+            add(&mut out, limit, exact.into_iter().map(|e| e.key));
         }
         if !partial {
             return out;
@@ -753,55 +444,63 @@ impl Db {
         // Сначала префиксы, потом вхождения: «F1: The Movie» не должна отдавать
         // лимит чужим ключам, где f1 стоит в середине.
         for prefix in [true, false] {
-            for (alias, keys) in &idx.fast {
-                if limit > 0 && out.len() >= limit {
-                    return out;
-                }
-                let hit = terms.iter().any(|term| {
-                    !term.is_empty()
-                        && if prefix {
-                            alias.as_str().starts_with(term)
-                        } else {
-                            alias.as_str().contains(term)
-                        }
-                });
-                if hit {
-                    add(&mut out, keys);
-                }
+            if limit > 0 && out.len() >= limit {
+                return out;
             }
+            // Ключ бывает дважды: по одной половине и по другой.
+            let enough = 2 * limit;
+            let mut hits: Vec<(String, Key)> = terms
+                .iter()
+                .flat_map(|term| {
+                    or_empty(if prefix {
+                        self.store.parts_from(term, enough)
+                    } else {
+                        self.parts_with(term, enough)
+                    })
+                })
+                .collect();
+            hits.sort_unstable();
+            add(&mut out, limit, hits.into_iter().map(|(_, key)| key));
         }
         out
+    }
+
+    /// Половины ключей, в которых есть `term`, и сами ключи — по алфавиту.
+    fn parts_with(&self, term: &str, limit: usize) -> Result<Vec<(String, Key)>, DbError> {
+        /// Больше стольких находок — слово частое, и первые `limit` по алфавиту
+        /// быстрее найдёт обход: он кончится, едва начавшись.
+        const COMMON: usize = 5000;
+        let cap = if limit == 0 { 0 } else { COMMON.max(limit) };
+        let found = self.store.entries_with(term, cap)?;
+        if cap > 0 && found.len() >= cap {
+            return self.store.parts_with(term, limit);
+        }
+        Ok(found
+            .iter()
+            .flat_map(|e| {
+                store::parts(&e.key)
+                    .into_iter()
+                    .filter(|part| part.contains(term))
+                    .map(|part| (part.to_owned(), e.key.clone()))
+            })
+            .collect())
     }
 
     /// Время последнего обновления базы по UTC, `ДД.ММ.ГГГГ ЧЧ:ММ`; для пустой
     /// базы — `01.01.2000 01:01` (`LastUpdateDB`, показывается на stats.html).
     pub fn last_update_db(&self) -> String {
-        let idx = read(&self.index);
-        match idx
-            .master
-            .values()
-            .map(|v| v.update_time)
-            .filter(|t| *t > gotime::ZERO)
-            .max()
-        {
-            Some(t) => gotime::format_dd_mm_yyyy_hh_mm(t),
+        match self.newest_entries(1).first() {
+            Some(e) => gotime::format_dd_mm_yyyy_hh_mm(e.value.update_time),
             None => "01.01.2000 01:01".into(),
         }
     }
+}
 
-    // ------------------------------------------------------------ кэш
-
-    /// Убирает до `take` записей кэша, к которым не обращались дольше
-    /// `validHour` (`take <= 0` — все такие) (`EvictCache`).
-    pub fn evict_cache(&self, take: i64) -> usize {
-        match self.cache_settings() {
-            Some((ttl, ..)) => self.cache.evict_stale(ttl, take),
-            None => 0,
+fn add(out: &mut BTreeSet<Key>, limit: usize, keys: impl Iterator<Item = Key>) {
+    for key in keys {
+        if limit > 0 && out.len() >= limit {
+            return;
         }
-    }
-
-    /// Сколько бакетов в кэше (`CacheSize`).
-    pub fn cache_size(&self) -> usize {
-        self.cache.len()
+        out.insert(key);
     }
 }

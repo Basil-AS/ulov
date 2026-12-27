@@ -30,7 +30,7 @@ use crate::value::{
     as_float, as_int, as_string, as_string_slice, torrent_time, torrent_time_zoned,
 };
 use crate::voicematch::canonical_voice;
-use crate::{Db, Key, Torrent, seasonfilter};
+use crate::{Db, Key, MasterEntry, Torrent, seasonfilter};
 
 mod by_id;
 mod latest;
@@ -106,12 +106,17 @@ impl Collected {
             return;
         }
         match self.0.get(&url) {
-            Some(prev) if torrent_time(&t, "updateTime") <= torrent_time(prev, "updateTime") => {}
+            // Копия под прежним именем: новее та, что позже обновилась или создана.
+            Some(prev) if times(&t) <= times(prev) => {}
             _ => {
                 self.0.insert(url, Arc::unwrap_or_clone(t));
             }
         }
     }
+}
+
+fn times(t: &Torrent) -> [GoTime; 2] {
+    ["updateTime", "createTime"].map(|field| torrent_time(t, field))
 }
 
 fn types_of(t: &Torrent) -> Vec<String> {
@@ -160,26 +165,19 @@ impl Db {
         !cfg.disable_trackers.iter().any(|t| equal_fold(t, name))
     }
 
-    /// `limitReads`: число читаемых бакетов ограничено `maxreadfile`, кроме
-    /// случая, когда кэш бакетов включён бессрочно.
-    fn limit_reads(&self) -> bool {
-        let cfg = self.config();
-        !cfg.evercache.enable || cfg.evercache.valid_hour > 0
-    }
-
-    fn max_read_file(&self) -> usize {
+    /// Сколько ключей читать за один поиск (`maxreadfile`); 0 — все.
+    fn read_limit(&self) -> usize {
         usize::try_from(self.config().max_read_file).unwrap_or(0)
     }
 
-    /// `limitKeysMap`: ключи списком, не больше `maxreadfile`. Go оставляет
-    /// первые в порядке обхода карты, то есть случайные; здесь — первые по алфавиту.
-    fn limit_keys(&self, keys: HashSet<Key>) -> Vec<Key> {
-        let mut out: Vec<Key> = keys.into_iter().collect();
-        if self.limit_reads() && out.len() > self.max_read_file() {
-            out.sort_unstable();
-            out.truncate(self.max_read_file());
-        }
-        out
+    /// `limitKeysMap`: не больше `maxreadfile` ключей. Go оставляет первые в порядке
+    /// обхода карты, то есть случайные; здесь — первые по алфавиту.
+    fn limit_keys(&self, keys: BTreeSet<Key>) -> impl Iterator<Item = Key> {
+        let limit = match self.read_limit() {
+            0 => usize::MAX,
+            limit => limit,
+        };
+        keys.into_iter().take(limit)
     }
 
     /// Записи бакета; бакет, который не читается, пропускается.
@@ -235,12 +233,7 @@ impl Db {
             if !s.is_empty() {
                 // Свободный текст — всегда поиск по части имени, даже когда
                 // есть точное совпадение.
-                let limit = if self.limit_reads() {
-                    self.max_read_file()
-                } else {
-                    0
-                };
-                let keys = self.matching_shard_keys(&[&s], true, limit);
+                let keys = self.matching_shard_keys(&[&s], true, self.read_limit());
                 for key in self.limit_keys(keys) {
                     for t in self.records(&key) {
                         if jackett_skip(&t) {
@@ -278,21 +271,14 @@ impl Db {
         }
         let s = search_name(search);
         let alt = search_name(&p.alt_name);
-        let mut keys = if p.exact {
-            let (prefix, suffix) = (format!("{s}:"), format!(":{s}"));
-            self.master_keys_where(|key| {
-                key.starts_with(&prefix)
-                    || key.ends_with(&suffix)
-                    || (!alt.is_empty() && key.contains(&alt))
-            })
+        let keys = if p.exact {
+            // Второе название ищется и частью имени; записи отбираются ниже.
+            let mut keys = self.matching_shard_keys(&[&s], false, 0);
+            keys.extend(self.entries_with(&[&alt]).into_iter().map(|e| e.key));
+            keys
         } else {
-            self.master_keys_where(|key| {
-                key.contains(&s) || (!alt.is_empty() && key.contains(&alt))
-            })
+            self.matching_shard_keys(&[&s, &alt], true, self.read_limit())
         };
-        if !p.exact && self.limit_reads() && keys.len() > self.max_read_file() {
-            keys.truncate(self.max_read_file());
-        }
 
         let mut found = Collected::default();
         for key in keys {
@@ -329,16 +315,17 @@ impl Db {
         if s.is_empty() && so.is_empty() {
             return Qualitys::new();
         }
-        let mut keys: Vec<(Key, GoTime)> = self.master_entries_where(|key| {
-            (!s.is_empty() && key.contains(&s)) || (!so.is_empty() && key.contains(&so))
+        let mut keys = self.entries_with(&[&s, &so]);
+        keys.sort_by(|a, b| {
+            let time = b.value.update_time.cmp(&a.value.update_time);
+            time.then_with(|| a.key.cmp(&b.key))
         });
-        keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        if self.limit_reads() && keys.len() > self.max_read_file() {
-            keys.truncate(self.max_read_file());
+        if self.read_limit() > 0 {
+            keys.truncate(self.read_limit());
         }
 
         let mut result: HashMap<String, BTreeMap<String, QualityRow>> = HashMap::new();
-        for (key, _) in keys {
+        for MasterEntry { key, .. } in keys {
             for t in self.records(&key) {
                 if !self.tracker_allowed(&as_string(t.get("trackerName")))
                     || !quality_eligible(&t, kind)
@@ -795,6 +782,98 @@ mod tests {
             RqNum::Parsed(_, _, 0)
         ));
         assert!(matches!(parse_rqnum("Матрица"), RqNum::None));
+    }
+
+    /// Раздача `url` под ключом `name:name`: обновлена и создана в эти дни мая.
+    fn put(db: &Db, name: &str, url: &str, updated: u32, created: u32) {
+        let day = |n: u32| format!("2026-05-{n:02}T00:00:00Z");
+        let Value::Object(t) = serde_json::json!({
+            "trackerName": "anidub", "url": url, "title": name, "name": name,
+            "originalname": name, "types": ["movie"], "relased": 2020, "quality": 1080,
+            "magnet": format!("magnet:?xt=urn:btih:{}", crate::md5_hex(url)),
+            "updateTime": day(updated), "createTime": day(created),
+        }) else {
+            unreachable!()
+        };
+        let rows = crate::Bucket::from([(url.to_owned(), Some(t.into()))]);
+        let at = torrent_time(rows[url].as_ref().unwrap(), "updateTime");
+        db.save_bucket(&format!("{name}:{name}"), rows, at).unwrap();
+    }
+
+    /// Копия под прежним именем, которую принёс `/sync`: в выдаче одна, новейшая.
+    #[test]
+    fn one_address_under_two_names() {
+        for (a, b) in [((2, 1), (3, 1)), ((2, 3), (3, 1)), ((2, 1), (2, 3))] {
+            for swap in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(ulov_config::Config::defaults(), dir.path()).unwrap();
+                let (old, new) = if swap {
+                    ("фильмб", "фильма")
+                } else {
+                    ("фильма", "фильмб")
+                };
+                put(&db, old, "http://x/1", a.0, a.1);
+                put(&db, new, "http://x/1", b.0, b.1);
+                let found = db.torrents_search(&TorrentsParams {
+                    search: "фильм".into(),
+                    ..Default::default()
+                });
+                let names: Vec<_> = found.iter().map(|t| as_string(t.get("name"))).collect();
+                assert_eq!(names, [new], "{a:?} {b:?}");
+            }
+        }
+    }
+
+    /// `maxreadfile`: сколько имён читает один поиск; 0 — все.
+    #[test]
+    fn the_read_limit() {
+        for (limit, want) in [(0, 6), (2, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (config, _) = ulov_config::parse(&format!("maxreadfile: {limit}\n"));
+            let db = Db::open(config, dir.path()).unwrap();
+            for n in 1..=5 {
+                put(&db, &format!("фильм{n}"), &format!("http://x/{n}"), n, 1);
+            }
+            put(&db, "кино", "http://x/9", 9, 1);
+            // По алфавиту раньше всех, но начинается не с искомого слова.
+            put(&db, "афильм", "http://x/8", 1, 1);
+            let query = db.jackett_search(&SearchParams {
+                query: "фильм".into(),
+                ..Default::default()
+            });
+            assert_eq!(query.results.len(), want);
+            let prefix = |t: &Torrent| as_string(t.get("name")).starts_with("фильм");
+            assert!(limit == 0 || query.results.iter().all(prefix));
+            let search = db.torrents_search(&TorrentsParams {
+                search: "фильм".into(),
+                ..Default::default()
+            });
+            assert_eq!(search.len(), want);
+            // Здесь первыми читаются имена, изменённые последними.
+            let rows = db.qualitys("фильм", "", "", 1, -1);
+            assert_eq!(rows.len(), want);
+            assert!(rows.contains_key("фильм5:фильм5"));
+            // Точное имя находится при любом пределе.
+            let exact = db.jackett_search(&SearchParams {
+                title: "фильм4".into(),
+                ..Default::default()
+            });
+            assert_eq!(exact.results.len(), 1);
+            // Одно русское имя у разных фильмов — предел действует и здесь.
+            for n in 1..=5 {
+                let mut rows = db.open_read("кино:кино").unwrap();
+                let t = rows.get_mut("http://x/9").unwrap().as_mut().unwrap();
+                Arc::make_mut(t).insert("url".into(), format!("http://y/{n}").into());
+                Arc::make_mut(t).insert("magnet".into(), format!("magnet:?xt=urn:btih:{n}").into());
+                db.save_bucket(&format!("кино:movie{n}"), rows, GoTime::now())
+                    .unwrap();
+            }
+            let same = db.jackett_search(&SearchParams {
+                title: "кино".into(),
+                ..Default::default()
+            });
+            assert_eq!(same.results.len(), if limit == 0 { 6 } else { 2 });
+        }
     }
 
     fn seeded(tracker: &str, sid: i64, pir: i64) -> Torrent {

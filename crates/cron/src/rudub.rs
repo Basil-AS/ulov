@@ -17,7 +17,7 @@
 //! - Зеркало: если `host` из настроек не отдаёт каталог, адрес берётся с
 //!   rudub.site, проверяется и записывается в `init.yaml`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -360,12 +360,7 @@ impl Parser {
         let url = format!("{RECORD_HOST}/article/{}#{}p", card.id, link.quality);
         let title = release_title(release, link.quality);
 
-        let db = self.ctx.db.clone();
-        let k = key.to_string();
-        let mut bucket = tokio::task::spawn_blocking(move || db.open_draft(&k))
-            .await
-            .map_err(|e| CronError::new(e.to_string()))?
-            .map_err(|e| CronError::new(e.to_string()))?;
+        let mut bucket = self.ctx.open_draft(key).await?;
         if !bucket.contains_key(&url)
             && let Some(old) = old_url(&bucket, &card.id, link.quality)
             && let Some(t) = bucket.remove(&old)
@@ -446,11 +441,11 @@ impl Parser {
             plog.updated(&url, &title);
             n.updated += 1;
         }
-        let db = self.ctx.db.clone();
-        let k = key.to_string();
-        tokio::task::spawn_blocking(move || db.save_draft(&k, bucket, now))
-            .await
-            .map_err(|e| CronError::new(e.to_string()))
+        let (drafts, changed) = (
+            BTreeMap::from([(key.to_owned(), bucket)]),
+            BTreeMap::from([(key.to_owned(), now)]),
+        );
+        self.ctx.save_drafts(drafts, changed).await
     }
 
     /// `.torrent`. Внешняя ошибка — скачивание закрыто гостям (401, 403 или

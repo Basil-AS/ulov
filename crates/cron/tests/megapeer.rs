@@ -21,6 +21,8 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/broken.rs"]
+mod broken;
 #[path = "support/names.rs"]
 mod names;
 #[path = "support/utf8.rs"]
@@ -284,13 +286,12 @@ fn mask_time(v: &str, start: GoTime) -> Value {
 
 /// Бакеты и индекс, как дамп генератора.
 fn dump(db: &Arc<Db>, start: GoTime) -> (Value, Value) {
-    db.save_changes_to_file_now().unwrap();
     let mut buckets = serde_json::Map::new();
     let mut index = serde_json::Map::new();
     for (key, info) in db.master_entries() {
         let when = gotime::format_rfc3339_nano(info.update_time);
         index.insert(key.clone(), mask_time(&when, start));
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let mut rows: serde_json::Map<String, Value> =
             serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
         for row in rows.values_mut() {
@@ -354,7 +355,7 @@ async fn matches_go_parser() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().to_path_buf();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), &work));
+    let db = Arc::new(Db::open(cfg.clone(), &work).unwrap());
     let (cron, _) = setup(cfg.clone(), &db, &work);
     assert!(cron.has_route("megapeer", "parse"));
     for op in ["parselatest", "parsealltask", "updatetasksparse"] {
@@ -402,7 +403,7 @@ async fn matches_go_parser() {
             row.insert((*k).into(), v.clone());
         }
         b.insert(url, Some(row.into()));
-        db.save_bucket(&key, b, GoTime::now());
+        db.save_bucket(&key, b, GoTime::now()).unwrap();
     };
     // Пробел в конце названия: после обрезки оно то же, magnet не качается.
     edit(
@@ -437,7 +438,7 @@ async fn matches_go_parser() {
 
     // Бакет «Сломанный / Broken» не читается (на его месте каталог, а в кэше
     // его нет): раздел 80 обрывается, и записи его страницы — тоже.
-    std::fs::create_dir_all(db.path_db(&name_to_hash("Сломанный", "Broken"))).unwrap();
+    broken::add(&db, &name_to_hash("Сломанный", "Broken"));
     run!("broken", "broken", cron.clone(), "maxpage=3");
 
     // Лишний тип у записи, бакет которой пишется из-за соседней (у 80101
@@ -514,6 +515,7 @@ async fn matches_go_parser() {
     got.insert("pauses".into(), Value::Object(pauses));
     got.insert("log".into(), json!(lines));
     got.insert("dumps".into(), Value::Object(dumps));
+    broken::remove(&db);
     let (buckets, index) = dump(&db, start);
     got.insert("buckets".into(), buckets);
     got.insert("index".into(), index);
@@ -553,7 +555,7 @@ async fn pauses_cycle_before_every_attempt() {
     let host = serve_site(site.clone()).await;
     let root = tempfile::tempdir().unwrap();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let (cron, _) = setup(cfg, &db, root.path());
     let secs = |v: Vec<Duration>| v.iter().map(Duration::as_secs).collect::<Vec<_>>();
     reply(&cron, "").await;
@@ -590,7 +592,7 @@ async fn a_site_in_utf8_is_read_the_same() {
         let host = serve(site, in_utf8).await;
         let root = tempfile::tempdir().unwrap();
         let cfg = config(&host);
-        let db = Arc::new(Db::new(cfg.clone(), root.path()));
+        let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
         let (cron, _) = setup(cfg, &db, root.path());
         let r = reply(&cron, "").await;
         got.push((r["added"].clone(), utf8::titles(&db)));

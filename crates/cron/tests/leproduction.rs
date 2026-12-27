@@ -20,6 +20,8 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/broken.rs"]
+mod broken;
 #[path = "support/names.rs"]
 mod names;
 #[path = "support/voices.rs"]
@@ -266,13 +268,12 @@ fn mask_time(v: &str, start: GoTime) -> Value {
 
 /// Бакеты и индекс, как дамп генератора.
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> (Value, Value) {
-    db.save_changes_to_file_now().unwrap();
     let mut buckets = serde_json::Map::new();
     let mut index = serde_json::Map::new();
     for (key, info) in db.master_entries() {
         let when = gotime::format_rfc3339_nano(info.update_time);
         index.insert(key.clone(), mask_time(&when, start));
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -344,7 +345,7 @@ async fn a_record_with_the_wrong_quality_moves() {
     let host = serve_site(site.clone()).await;
     let root = tempfile::tempdir().unwrap();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     let first = reply(&cron, "limit_page=1").await;
     let key = name_to_hash("Наруто", "Naruto");
@@ -364,7 +365,7 @@ async fn a_record_with_the_wrong_quality_moves() {
     row.insert("magnet".into(), json!("magnet:?xt=urn:btih:11"));
     row.insert("kept".into(), created.clone());
     b.insert(wrong.clone(), Some(row.into()));
-    db.save_bucket(&key, b, GoTime::now());
+    db.save_bucket(&key, b, GoTime::now()).unwrap();
 
     let second = reply(&cron, "limit_page=1").await;
     assert_eq!(second["added"], 0, "{second}");
@@ -388,7 +389,7 @@ async fn a_record_with_the_wrong_quality_moves() {
     other.insert("url".into(), json!(wrong));
     other.insert("kept".into(), json!("other"));
     b.insert(wrong.clone(), Some(other.into()));
-    db.save_bucket(&key, b, GoTime::now());
+    db.save_bucket(&key, b, GoTime::now()).unwrap();
     reply(&cron, "limit_page=1").await;
     let b = db.open_read(&key).unwrap();
     assert_eq!(b[&own].as_ref().unwrap()["kept"], created);
@@ -408,7 +409,7 @@ async fn matches_go_parser() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().to_path_buf();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), &work));
+    let db = Arc::new(Db::open(cfg.clone(), &work).unwrap());
     let cron = setup(cfg.clone(), &db, &work);
     assert!(cron.has_route("leproduction", "parse"));
     for op in ["parselatest", "parsealltask", "updatetasksparse"] {
@@ -455,7 +456,7 @@ async fn matches_go_parser() {
             row.insert((*k).into(), v.clone());
         }
         b.insert(url, Some(row.into()));
-        db.save_bucket(&key, b, GoTime::now());
+        db.save_bucket(&key, b, GoTime::now()).unwrap();
     };
     // magnet из пробела: качается снова.
     edit(
@@ -479,9 +480,9 @@ async fn matches_go_parser() {
     // Отрицательный limit_page — по пейджеру.
     run!("changed", "changed", cron, "limit_page=-1");
 
-    // Бакет «Каталог / Directory» не читается (на его месте каталог): все
+    // Бакет «Каталог / Directory» не читается: все
     // записи страницы failed, и бакеты этой страницы не пишутся.
-    std::fs::create_dir_all(db.path_db(&name_to_hash("Каталог", "Directory"))).unwrap();
+    broken::add(&db, &name_to_hash("Каталог", "Directory"));
     run!("broken", "broken", cron, "limit_page=1");
 
     // Второй прогон, пока первый ждёт ответа: «work».
@@ -538,6 +539,7 @@ async fn matches_go_parser() {
     .unwrap();
     got.insert("requests".into(), requests);
     got.insert("log".into(), json!(lines));
+    broken::remove(&db);
     let (buckets, index) = dump(&db, &host, start);
     got.insert("buckets".into(), buckets);
     got.insert("index".into(), index);
@@ -610,7 +612,7 @@ async fn delays_like_go() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(&format!("http://{addr}"));
     cfg.trackers.leproduction.parse_delay = 300;
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     cron.ctx().record_pauses(log.clone());
     let r = reply(&cron, "").await;

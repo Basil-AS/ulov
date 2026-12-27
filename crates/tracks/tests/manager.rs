@@ -189,7 +189,6 @@ fn config() -> Config {
     let mut cfg = Config::defaults();
     cfg.tracks = true;
     cfg.tracks_log = true;
-    cfg.evercache.enable = false;
     cfg
 }
 
@@ -198,8 +197,7 @@ fn stand(cfg: Config, analyzer: Arc<Fake>, seed: impl FnOnce(&Path)) -> Stand {
     let data = dir.path().join("Data");
     std::fs::create_dir_all(data.join("fdb")).unwrap();
     seed(&data);
-    let db = Arc::new(Db::new(cfg, &data));
-    db.rebuild_indexes().unwrap();
+    let db = Arc::new(Db::open(cfg, &data).unwrap());
     let tracks = Arc::new(TracksDb::new(&data));
     tracks.load().unwrap();
     let manager = Manager::new(db.clone(), tracks.clone(), &data, analyzer);
@@ -256,10 +254,23 @@ impl Stand {
             .collect()
     }
 
-    /// Бакет с диска, после записи несохранённых.
+    /// Запись, тело которой — не BLOB: бакет с ней не читается.
+    fn spoil(&self, url: &str) {
+        let base = rusqlite::Connection::open(self.data.join(ulov_filedb::DB_FILE)).unwrap();
+        let n = base
+            .execute("UPDATE releases SET body='broken' WHERE url=?1", [url])
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// Бакет, каким его прочитает новый процесс.
     fn on_disk(&self, key: &str) -> Rows {
-        self.db.flush_dirty_buckets();
-        rows(Db::new(config(), &self.data).open_read(key).unwrap())
+        rows(
+            Db::open(config(), &self.data)
+                .unwrap()
+                .open_read(key)
+                .unwrap(),
+        )
     }
 
     fn attempt(&self, key: &str, url: &str) -> i64 {
@@ -474,7 +485,7 @@ async fn passes_like_go() {
     for p in &g.process {
         let mut cfg = config();
         assert_eq!(cfg.tracks_attempt, g.tracksatempt);
-        (cfg.tracks, cfg.tracks_log, cfg.evercache.enable) = (p.tracks, p.trackslog, p.evercache);
+        (cfg.tracks, cfg.tracks_log) = (p.tracks, p.trackslog);
         let fake = Fake::failing();
         let s = stand(cfg, fake.clone(), |data| g.process_seed.write(data));
         if !p.dirty.is_empty() {
@@ -482,10 +493,10 @@ async fn passes_like_go() {
             for t in bucket.values_mut().flatten() {
                 Arc::make_mut(t).insert("sid".into(), 77.into());
             }
-            s.db.save_bucket(&p.dirty, bucket, time("2026-03-01T00:00:00Z"));
+            s.db.save_bucket(&p.dirty, bucket, time("2026-03-01T00:00:00Z"))
+                .unwrap();
         }
         let index = s.db.master_entries();
-        let index_file = std::fs::read(s.data.join("masterDb.bz")).unwrap();
         // С кэшем бакетов попытка Go остаётся на диске, а следующий проход
         // берёт бакет из кэша, и число не растёт. Здесь — как без кэша.
         let mut passes = if p.evercache {
@@ -554,14 +565,9 @@ async fn passes_like_go() {
                 "{what}: раздача анализировалась дважды"
             );
 
-            // Индекс не меняется ни в памяти, ни на диске, хотя Go поднимает
-            // время каждого бакета с неудачей.
+            // Индекс не меняется, хотя Go поднимает время каждого бакета с
+            // неудачей.
             assert_eq!(s.db.master_entries(), index, "{what}");
-            assert_eq!(
-                std::fs::read(s.data.join("masterDb.bz")).unwrap(),
-                index_file,
-                "{what}"
-            );
             assert_eq!(want.touched.is_empty(), want.buckets.is_empty(), "{what}");
 
             let expected = merge_buckets(&g.process_seed, &want.buckets);
@@ -826,7 +832,8 @@ async fn a_change_during_the_analysis_is_kept() {
                 }
                 _ => *t = None,
             }
-            db.save_bucket(&key, bucket, time("2026-03-31T11:00:00Z"));
+            db.save_bucket(&key, bucket, time("2026-03-31T11:00:00Z"))
+                .unwrap();
             Err("no peers".into())
         }
     });
@@ -884,7 +891,8 @@ async fn the_queue_reads_torrents_when_their_turn_comes() {
         let key = format!("b:{n}");
         let mut bucket = s.db.open_read(&key).unwrap();
         change(&mut bucket);
-        s.db.save_bucket(&key, bucket, time("2026-03-31T11:00:00Z"));
+        s.db.save_bucket(&key, bucket, time("2026-03-31T11:00:00Z"))
+            .unwrap();
     };
     let set = |n: u8, field: &str, value: Value| {
         change(n, &|b| {
@@ -908,7 +916,7 @@ async fn the_queue_reads_torrents_when_their_turn_comes() {
         b.insert("http://other".into(), t);
     });
     change(4, &|b| drop(b.insert("http://4".into(), None)));
-    std::fs::write(s.db.path_db("b:5"), b"broken").unwrap();
+    s.spoil("http://5");
     // Из трёх записей шестой одна пропала, у другой больше попыток.
     change(6, &|b| drop(b.remove("http://6b")));
     set(7, "ffprobe_tryingdata", json!(0));
@@ -935,7 +943,6 @@ async fn an_attempt_that_cannot_be_written_is_skipped() {
         Err("no peers".to_string())
     });
     let s = stand(config(), fake, plain(1..=2));
-    let path = s.db.path_db("b:2");
     let (tx, stop) = (s.stop_tx.clone(), s.stop.clone());
     let manager = s.manager.clone();
     let pass = tokio::spawn(async move {
@@ -943,10 +950,10 @@ async fn an_attempt_that_cannot_be_written_is_skipped() {
         manager.process_once(2, time(NOW), &mut stop).await
     });
     tokio::time::sleep(Duration::from_secs(50)).await;
-    std::fs::write(&path, b"broken").unwrap();
+    s.spoil("http://2");
     assert_eq!(pass.await.unwrap(), 2);
     assert_eq!(s.attempt("b:1", "http://1"), 1);
-    assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+    assert!(s.db.open_read("b:2").is_err());
     drop(tx);
 }
 

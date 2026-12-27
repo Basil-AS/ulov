@@ -78,7 +78,7 @@ fn bucket_changes_match_go() {
         log_fdb_retention_days: 0,
         ..Config::default()
     };
-    let db = Db::new(cfg, &data);
+    let db = Db::open(cfg, &data).unwrap();
     let log = data.join("log").join(format!("fdb.{}.log", today()));
     let from = SystemTime::now() - Duration::from_secs(60);
     let at = GoTime::from_unix(
@@ -96,11 +96,11 @@ fn bucket_changes_match_go() {
         match step["op"].as_str().unwrap() {
             "save" => {
                 let b: Bucket = serde_json::from_str(&input()).unwrap();
-                db.save_bucket(key, b, at);
+                db.save_bucket(key, b, at).unwrap();
             }
             "merge" => {
                 let recs: Vec<Torrent> = serde_json::from_str(&input()).unwrap();
-                let mut bucket = db.open_read_or_empty(key).unwrap();
+                let mut bucket = db.open_read(key).unwrap();
                 let mut changed = false;
                 for inc in recs {
                     let url = inc["url"].as_str().unwrap().to_owned();
@@ -113,16 +113,20 @@ fn bucket_changes_match_go() {
                     changed = true;
                 }
                 if changed {
-                    db.save_bucket(key, bucket, at);
+                    db.save_bucket(key, bucket, at).unwrap();
                 }
             }
-            "flush" => {
-                db.flush_dirty_buckets();
-            }
+            "flush" => db.checkpoint().unwrap(),
+            // Бакет не читается, и прежняя версия считается пустой.
             "corrupt" => {
-                let p = db.path_db(key);
-                fs::create_dir_all(p.parent().unwrap()).unwrap();
-                fs::write(p, "not gzip").unwrap();
+                rusqlite::Connection::open(data.join("ulov.db"))
+                    .unwrap()
+                    .execute(
+                        "UPDATE releases SET body=x'00'
+                         WHERE id/(1<<20) = (SELECT id FROM names WHERE key=?1)",
+                        [key],
+                    )
+                    .unwrap();
             }
             op => panic!("шаг {op}"),
         }
@@ -219,9 +223,9 @@ fn cleanup_matches_go() {
     }
 }
 
-/// Очистка — после записи индекса; без `logFdb` журнала нет совсем.
+/// Очистка — вместе с [`Db::checkpoint`]; без `logFdb` журнала нет совсем.
 #[test]
-fn the_index_save_cleans_up_and_the_log_is_off_by_default() {
+fn a_checkpoint_cleans_up_and_the_log_is_off_by_default() {
     let t = tempfile::tempdir().unwrap();
     let data = t.path().join("Data");
     fs::create_dir_all(data.join("log")).unwrap();
@@ -232,23 +236,23 @@ fn the_index_save_cleans_up_and_the_log_is_off_by_default() {
         log_fdb_max_files: 1,
         ..Config::default()
     };
-    let db = Db::new(cfg, &data);
+    let db = Db::open(cfg, &data).unwrap();
     let b: Bucket = serde_json::from_str(r#"{"u": {"title": "T"}}"#).unwrap();
-    db.save_bucket("a:b", b.clone(), GoTime::now());
+    db.save_bucket("a:b", b.clone(), GoTime::now()).unwrap();
     db.flush_fdb_log();
     assert!(old.exists());
-    db.save_changes_to_file_now().unwrap();
+    db.checkpoint().unwrap();
     assert!(!old.exists());
     let log = data.join(format!("log/fdb.{}.log", today()));
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
-    db.save_bucket("c:d", b.clone(), GoTime::now());
+    db.save_bucket("c:d", b.clone(), GoTime::now()).unwrap();
     db.close_fdb_log();
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
 
     let off = t.path().join("Off");
-    let db = Db::new(Config::default(), &off);
-    db.save_bucket("a:b", b, GoTime::now());
-    db.save_changes_to_file_now().unwrap();
+    let db = Db::open(Config::default(), &off).unwrap();
+    db.save_bucket("a:b", b, GoTime::now()).unwrap();
+    db.checkpoint().unwrap();
     db.close_fdb_log();
     assert!(!off.join("log").exists());
 }

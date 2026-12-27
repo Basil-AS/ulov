@@ -341,7 +341,7 @@ pub fn last_update_db(s: &Server) -> Response {
     Response::json(200, &json!({"lastupdatedb": s.db.last_update_db()}))
 }
 
-/// `/jsondb/save`: записать индекс сейчас. Пока идёт запись — `work`; при
+/// `/jsondb/save`: перенести записанное из журнала в базу сейчас. Пока идёт запись — `work`; при
 /// синхронизации с другим сервером (`syncapi`) — не пишем.
 pub fn jsondb_save(s: &Server) -> Response {
     if s.jsondb_save_work.load(Ordering::SeqCst) {
@@ -351,7 +351,7 @@ pub fn jsondb_save(s: &Server) -> Response {
         return Response::plain(200, "syncapi");
     }
     s.jsondb_save_work.store(true, Ordering::SeqCst);
-    let r = s.db.save_changes_to_file_now();
+    let r = s.db.checkpoint();
     s.jsondb_save_work.store(false, Ordering::SeqCst);
     match r {
         Ok(()) => Response::plain(200, "ok"),

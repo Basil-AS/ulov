@@ -84,7 +84,7 @@ fn guest_pane_is_one_sided_and_bounded() {
 fn v_page_rejection_is_reported_once_per_run() {
     let temp = tempfile::tempdir().unwrap();
     let cfg = ulov_config::Config::defaults();
-    let db = Arc::new(ulov_filedb::Db::new(cfg.clone(), temp.path()));
+    let db = Arc::new(ulov_filedb::Db::open(cfg.clone(), temp.path()).unwrap());
     let fetcher = ulov_fetch::Fetcher::new(cfg.clone(), temp.path(), Arc::new(NoFlare));
     let parser = Parser {
         ctx: Arc::new(Ctx::new(cfg, db, fetcher, temp.path())),
@@ -429,4 +429,73 @@ fn play_season_packs_need_a_season_heading_and_its_own_pack() {
         packs[0].released.map(gotime::format_rfc3339_nano),
         Some("2026-12-09T00:00:00Z".to_string())
     );
+}
+
+/// Имени сериала на странице нет — берётся у серий, которые уже записаны.
+#[test]
+fn the_russian_name_is_taken_from_saved_episodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(ulov_config::Config::defaults(), dir.path()).unwrap();
+    let row = |tracker: &str, path: &str, name: &str, original: &str, day: &str| {
+        TorrentRecord {
+            tracker_name: tracker.into(),
+            url: format!("https://www.lostfilm.tv/{path}/"),
+            title: format!("{name} / {original} / 6 сезон 5 серия [2026]"),
+            magnet: "magnet:?xt=urn:btih:1".into(),
+            update_time: format!("2026-12-{day}T00:00:00Z"),
+            name: name.into(),
+            original_name: original.into(),
+            ..TorrentRecord::default()
+        }
+        .to_map()
+    };
+    let (path, en) = ("series/Only_Murders/season_6/episode", "Only Murders");
+    let bare = || row(TRACKER, &format!("{path}_5"), en, en, "24");
+    let named = |t: Torrent| {
+        let t = with_known_name(&db, t).unwrap();
+        ["name", "originalname", "title"].map(|f| as_string(t.get(f)).into_owned())
+    };
+    let rest = "6 сезон 5 серия [2026]";
+    let unknown = [en, en, &format!("{en} / {en} / {rest}")].map(String::from);
+    assert_eq!(named(bare()), unknown);
+
+    let save = |t: Torrent| {
+        let key = name_to_hash(&as_string(t.get("name")), &as_string(t.get("originalname")));
+        let mut draft = db.open_draft(&key).unwrap();
+        draft.insert(as_string(t.get("url")).into_owned(), Some(t.into()));
+        db.save_crawled(&key, draft, GoTime::now()).unwrap();
+    };
+    // Другой трекер, другой сериал с тем же именем, серия без имени.
+    save(row("anistar", &format!("{path}_1"), "Чужое", en, "30"));
+    save(row(
+        TRACKER,
+        "series/Only_Murders_2/season_1/episode_1",
+        "Другой",
+        en,
+        "30",
+    ));
+    save(row(TRACKER, "movies/Only_Murders", "Фильм", en, "30"));
+    save(bare());
+    assert_eq!(named(bare()), unknown);
+    // Имя сменили: годится последнее.
+    save(row(
+        TRACKER,
+        &format!("{path}_4"),
+        "Убийства",
+        "Only Murders!",
+        "22",
+    ));
+    save(row(TRACKER, &format!("{path}_3"), "Старое", en, "15"));
+    let (ru, en) = ("Убийства", "Only Murders!");
+    let known = [ru, en, &format!("{ru} / {en} / {rest}")].map(String::from);
+    assert_eq!(named(bare()), known);
+    // Фильмов это не касается.
+    let movie = row(
+        TRACKER,
+        "movies/Only_Murders_3",
+        "Only Murders",
+        "Only Murders",
+        "24",
+    );
+    assert_eq!(named(movie), unknown);
 }

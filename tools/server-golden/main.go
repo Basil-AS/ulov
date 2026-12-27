@@ -24,10 +24,6 @@
 //
 //	(cd tools/server-golden && GOWORK=off GOPROXY=off go run . devgen ../../crates/server/tests/golden)
 //
-// Эталон команды `jacred maintain` на том же сиде (maintain.go):
-//
-//	(cd tools/server-golden && GOWORK=off GOPROXY=off go run . maintaingen ../../crates/server/tests/golden)
-//
 // Эталон /health/background-jobs, /stats/parsers и /cron/maintenance/parseallstatus (jobs.go):
 //
 //	(cd tools/server-golden && GOWORK=off GOPROXY=off go run . jobsgen ../../crates/server/tests/golden/jobs.json)
@@ -88,8 +84,6 @@ func main() {
 		syncGen(os.Args[2])
 	case len(os.Args) == 3 && os.Args[1] == "devgen":
 		devGen(os.Args[2])
-	case len(os.Args) == 3 && os.Args[1] == "maintaingen":
-		maintainGen(os.Args[2])
 	case len(os.Args) == 4 && os.Args[1] == "devscenario":
 		devScenarioRun(os.Args[2], os.Args[3])
 	case len(os.Args) == 3 && os.Args[1] == "jobsgen":

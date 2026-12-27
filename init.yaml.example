@@ -26,18 +26,17 @@ devkey: ""
 
 # ── Database ──────────────────────────────────────────────────────────────────
 
-# Directory nesting depth for bucket files under Data/fdb/
-# 2 (default) creates Data/fdb/ab/cdef...  — recommended for large databases
-# 1 creates Data/fdb/a/abcd...
-fdbPathLevels: 2
-
 # Merge the same release from different trackers into one search result.
 # mergenumduplicates does it for the NUM app.
 mergeduplicates: true
 mergenumduplicates: true
 
-# Max number of bucket files read for one search
+# Max number of titles read for one search (0 = unlimited)
 maxreadfile: 200
+
+# Check the tracker addresses of all releases every hour and serve the live ones
+# at /trackers.txt
+trackerslist: false
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 
@@ -69,24 +68,6 @@ opensync_v1: false
 # Rebuild Data/temp/stats.json every N minutes.
 # -1 disables automatic scans, including startup; /stats/refresh stays available.
 timeStatsUpdate: 90
-
-# ── In-memory bucket cache (Evercache) ────────────────────────────────────────
-# Keeps recently opened buckets in memory to reduce disk reads on searches.
-# The cache is capped at maxOpenWriteTask entries; when full the oldest
-# dropCacheTake entries are evicted. Stale entries (older than validHour) are
-# swept periodically by the background evercache cron.
-#
-#   validHour        — cache TTL in hours; entries older than this are evicted.
-#                      0 turns the cache off, lifts the maxreadfile limit and
-#                      rebuilds the list of live trackers (/trackers.txt) hourly
-#   maxOpenWriteTask — max buckets held in memory (reduce to 200-300 on 1 GB VPS)
-#   dropCacheTake    — how many buckets to evict when the cap is hit
-
-evercache:
-  enable: true
-  validHour: 1
-  maxOpenWriteTask: 500
-  dropCacheTake: 100
 
 # ── Torznab XML (Sonarr / Radarr / Prowlarr) ─────────────────────────────────
 #   enable       — serve Torznab XML at /torznab/api,

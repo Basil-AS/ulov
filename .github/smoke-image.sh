@@ -33,5 +33,5 @@ run sh -c 'command -v Xvfb'
 
 "$engine" stop -t 60 "$id" > /dev/null
 [[ $("$engine" inspect --format '{{.State.ExitCode}}' "$id") == 0 ]]
-"$engine" logs "$id" 2>&1 | grep 'database saved successfully'
+"$engine" logs "$id" 2>&1 | grep 'Ulov stopped'
 echo "образ работает"

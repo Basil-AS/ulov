@@ -14,8 +14,8 @@ use socket2::{Domain, Socket, Type};
 use tokio::net::TcpListener;
 use ulov_cron::Cron;
 use ulov_fetch::{Fetcher, FlareProcess};
-use ulov_filedb::Db;
 use ulov_filedb::tracks::TracksDb;
+use ulov_filedb::{Db, DbError};
 use ulov_server::{Server, VersionInfo};
 
 /// Аллокатор musl не отдаёт системе память, занятую мелкими кусками вперемешку, а
@@ -110,36 +110,29 @@ async fn run() -> Result<(), String> {
         tracing::info!("config: {CONFIG_PATH} not found — wrote default config");
     }
     let cfg = loaded.config;
-    for dir in ["fdb", "temp", "log", "tracks", "cookie"] {
+    for dir in ["temp", "log", "tracks", "cookie"] {
         let _ = std::fs::create_dir_all(Path::new(DATA_DIR).join(dir));
     }
 
     // Как InitFlareService в Go — первым: браузер (CloakBrowser) начинает
-    // загружаться, пока строится индекс. Сама служба стартует при первом запросе.
+    // загружаться, пока открывается база. Сама служба стартует при первом запросе.
     let flare = Arc::new(FlareProcess::new(&cfg.flaresolverr_go, Path::new(DATA_DIR)));
     flare.prepare();
     let fetcher = Fetcher::new(cfg.clone(), Path::new(DATA_DIR), flare);
     fetcher.start();
 
-    let db = Arc::new(Db::new(cfg.clone(), DATA_DIR));
-    let db2 = db.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        db2.rebuild_indexes()
-            .map_err(|e| format!("rebuild indexes: {e}"))?;
-        match db2.recover_lost_buckets() {
-            Ok(0) => {}
-            Ok(n) => tracing::warn!("filedb: {n} buckets were missing from the index, added back"),
-            Err(e) => tracing::warn!("filedb: looking for lost buckets failed: {e}"),
-        }
-        if let Err(e) = db2.save_changes_to_file_now() {
-            tracing::warn!("failed to persist migrated index: {e}");
-        }
-        let n = db2.rebuild_ordered_cache().len();
-        tracing::info!("filedb: ordered cache built ({n} entries)");
-        Ok(())
+    let db = tokio::task::spawn_blocking({
+        let cfg = cfg.clone();
+        // Первый запуск после прежней версии переносит базу: на большой это минуты.
+        move || Db::open(cfg, DATA_DIR)
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?
+    .map_err(|e| match e.is_damage() {
+        true => format!("{e}. `ulov maintain --mode=restore` puts a daily copy in its place"),
+        false => e.to_string(),
+    })?;
+    let db = Arc::new(db);
 
     let tracks = Arc::new(TracksDb::new(DATA_DIR));
     match tracks.load() {
@@ -161,14 +154,6 @@ async fn run() -> Result<(), String> {
     server.set_cron(cron);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let jobs = tokio::spawn(background_jobs(db.clone(), stop_rx.clone()));
-    if cfg.evercache.enable && cfg.evercache.valid_hour > 0 {
-        let take = if cfg.evercache.drop_cache_take > 0 {
-            cfg.evercache.drop_cache_take
-        } else {
-            100
-        };
-        tokio::spawn(evercache_cron(db.clone(), take, stop_rx.clone()));
-    }
     tokio::spawn(config_reloader(server.clone(), stop_rx.clone()));
     tokio::spawn(ulov_server::synccron::run_sync_cron(
         db.clone(),
@@ -178,11 +163,10 @@ async fn run() -> Result<(), String> {
         db.clone(),
         stop_rx.clone(),
     ));
-    // Data/trackers.txt — только при вечном кэше (`validHour <= 0`), как в Go.
+    // Data/trackers.txt: работает, пока в живом конфиге `trackerslist: true`.
     tokio::spawn(ulov_server::trackerscron::run_trackers_cron(
         db.clone(),
         DATA_DIR.into(),
-        cfg.evercache.enable && cfg.evercache.valid_hour <= 0,
         stop_rx.clone(),
     ));
     // Дорожки раздач: работает, пока в живом конфиге `tracks: true`.
@@ -255,8 +239,8 @@ async fn run() -> Result<(), String> {
 
     let _ = stop_tx.send(true);
     server.stop_background();
-    // База должна записаться раньше, чем systemd потеряет терпение, поэтому
-    // фоновые задачи ждут не дольше SHUTDOWN_GRACE.
+    // Раньше, чем systemd потеряет терпение: фоновые задачи ждут не дольше
+    // SHUTDOWN_GRACE.
     let background = async {
         let _ = jobs.await;
         let _ = stats.await;
@@ -273,15 +257,9 @@ async fn run() -> Result<(), String> {
     // Браузерные операции получают до 10 с, затем служба и Xvfb закрываются,
     // куки и реестр Cloudflare пишутся на диск.
     fetcher.shutdown().await;
-    tracing::info!("saving database...");
     tokio::task::spawn_blocking(move || {
-        let n = db.flush_dirty_buckets();
-        if n > 0 {
-            tracing::info!("flushed {n} dirty buckets");
-        }
-        match db.save_changes_to_file_now() {
-            Ok(()) => tracing::info!("database saved successfully"),
-            Err(e) => tracing::error!("error saving masterDb: {e}"),
+        if let Err(e) = db.checkpoint() {
+            tracing::error!("{e}");
         }
         // Последние строки журнала изменений — на диск (`CloseFdbLog`).
         db.close_fdb_log();
@@ -383,53 +361,26 @@ async fn shutdown_signal() {
     tracing::info!("shutting down...");
 }
 
-/// Сколько записей может ждать записи на диск. Изменённый бакет лежит в памяти
-/// разобранным, около 3 КБ на запись, и за 30 с дюжина обходов копила сотни мегабайт.
-const MAX_DIRTY_RECORDS: usize = 20_000;
-
-/// `RunBackgroundJobs`: раз в 30 с — бакеты на диск (и индекс, если пора),
-/// раз в 10 минут — упорядоченный индекс для обходов. Накопилось много записей —
-/// бакеты пишутся раньше.
+/// Раз в 30 с записанное переходит из журнала в базу, раз в час — копия дня, если её
+/// ещё нет, и словарь для сжатия, если он уже нужен.
 async fn background_jobs(db: Arc<Db>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let mut flush = tokio::time::interval(Duration::from_secs(30));
-    let mut ordered = tokio::time::interval(Duration::from_secs(600));
-    let mut full = tokio::time::interval(Duration::from_secs(1));
-    flush.tick().await;
-    ordered.tick().await;
+    let mut checkpoint = tokio::time::interval(Duration::from_secs(30));
+    let mut hourly = tokio::time::interval(Duration::from_secs(3600));
+    checkpoint.tick().await;
     loop {
-        tokio::select! {
+        let job: fn(&Db) -> Result<(), DbError> = tokio::select! {
             _ = stop.changed() => return,
-            _ = flush.tick() => {
-                let db = db.clone();
-                let _ = tokio::task::spawn_blocking(move || db.persist_pending_changes()).await;
-            }
-            _ = full.tick() => if db.dirty_records() >= MAX_DIRTY_RECORDS {
-                let db = db.clone();
-                let _ = tokio::task::spawn_blocking(move || db.flush_dirty_buckets()).await;
+            _ = checkpoint.tick() => Db::checkpoint,
+            _ = hourly.tick() => |db| {
+                db.train_dictionary()?;
+                db.daily_copy()
             },
-            _ = ordered.tick() => {
-                let db = db.clone();
-                let _ = tokio::task::spawn_blocking(move || { db.rebuild_ordered_cache(); }).await;
-            }
-        }
-    }
-}
-
-/// `RunEvercacheCron`: раз в 10 минут выбрасывает из кэша протухшие бакеты.
-async fn evercache_cron(db: Arc<Db>, take: i64, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let mut tick = tokio::time::interval(Duration::from_secs(600));
-    tick.tick().await;
-    loop {
-        tokio::select! {
-            _ = stop.changed() => return,
-            _ = tick.tick() => {
-                let db2 = db.clone();
-                if let Ok(n) = tokio::task::spawn_blocking(move || db2.evict_cache(take)).await
-                    && n > 0
-                {
-                    tracing::info!("evercache: evicted {n} stale entries (cache size={})", db.cache_size());
-                }
-            }
+        };
+        let db = db.clone();
+        match tokio::task::spawn_blocking(move || job(&db)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!("{e}"),
+            Err(e) => tracing::error!("database: {e}"),
         }
     }
 }
@@ -471,37 +422,21 @@ async fn config_reloader(server: Arc<Server>, mut stop: tokio::sync::watch::Rece
 mod tests {
     use super::*;
 
-    /// Много изменённых записей пишутся сразу, а не через 30 с; немного — ждут.
+    /// Копия дня появляется сразу после запуска, а не через час.
     #[tokio::test]
-    async fn many_pending_records_are_written_early() {
+    async fn the_daily_copy_is_made_at_start() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Db::new(ulov_config::Config::default(), dir.path()));
-        let save = |key: &str, n: usize| {
-            let row = |i: usize| serde_json::json!({"url": i.to_string(), "title": "x"});
-            let bucket = (0..n)
-                .map(|i| {
-                    (
-                        i.to_string(),
-                        Some(row(i).as_object().unwrap().clone().into()),
-                    )
-                })
-                .collect();
-            db.save_bucket(key, bucket, ulov_filedb::GoTime::now());
-        };
-        save("мало:few", MAX_DIRTY_RECORDS - 1);
-        let (_stop, stopped) = tokio::sync::watch::channel(false);
-        tokio::spawn(background_jobs(db.clone(), stopped));
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(db.dirty_count(), 1);
-        save("ещё:one", 1);
-        assert_eq!(db.dirty_records(), MAX_DIRTY_RECORDS);
+        let db = Db::open(ulov_config::Config::default(), dir.path()).unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let jobs = tokio::spawn(background_jobs(Arc::new(db), stopped));
         for _ in 0..100 {
-            if db.dirty_count() == 0 {
-                return;
+            if Db::copies(dir.path()).len() == 1 {
+                stop.send(true).unwrap();
+                return jobs.await.unwrap();
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("still {} pending", db.dirty_records());
+        panic!("no copy");
     }
 
     #[test]

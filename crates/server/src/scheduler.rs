@@ -491,7 +491,7 @@ mod tests {
         let cfg = ulov_config::Config::defaults();
         let cron = ulov_cron::Cron::new(
             cfg.clone(),
-            Arc::new(ulov_filedb::Db::new(cfg.clone(), tmp.path())),
+            Arc::new(ulov_filedb::Db::open(cfg.clone(), tmp.path()).unwrap()),
             ulov_fetch::Fetcher::new(
                 cfg.clone(),
                 tmp.path(),
@@ -784,9 +784,8 @@ mod tests {
             |body: &str| std::fs::write(&path, body.replace("FAKE", &fake)).unwrap();
         write_crontab(&g.crontab1);
         let data = work.join("Data");
-        std::fs::create_dir_all(data.join("fdb")).unwrap();
-        let db = Arc::new(Db::new(cfg.clone(), &data));
-        db.rebuild_indexes().unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
         let server = Server::new(
             cfg,
             db,

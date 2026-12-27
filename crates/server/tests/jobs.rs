@@ -177,7 +177,6 @@ fn write_files(g: &Golden, data: &Path, cf_recent: i64, cf_expired: i64) {
     for d in &g.dirs {
         std::fs::create_dir_all(data.join(d)).unwrap();
     }
-    std::fs::create_dir_all(data.join("fdb")).unwrap();
 }
 
 /// Ответ Go без строк, которых здесь нет в `/stats/parsers`: viruseproject не
@@ -226,8 +225,7 @@ async fn background_jobs_and_parser_health_like_go() {
     let fake = serve_fake(hit_tx, release_rx).await;
     let (cfg, warnings) = ulov_config::parse(&g.config.replace("FAKE", &fake));
     assert!(warnings.is_empty(), "{warnings:?}");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
-    db.rebuild_indexes().unwrap();
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), &data, Arc::new(NoFlare));
     let server = Server::new(
         cfg.clone(),

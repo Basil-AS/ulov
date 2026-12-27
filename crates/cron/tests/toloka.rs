@@ -535,10 +535,9 @@ fn take_log(state: &Shared) -> Value {
 }
 
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -710,7 +709,7 @@ async fn matches_go_parser() {
     std::fs::create_dir_all(data.join("temp")).unwrap();
     std::fs::write(data.join("temp/toloka_taskParse.json"), PLANTED_TASKS).unwrap();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let (cron, fetcher) = setup(cfg.clone(), db.clone(), &data, "");
     let start = GoTime::now();
     let ops = &want["ops"];
@@ -865,7 +864,7 @@ async fn error_replies_carry_the_login_status() {
     let host = serve_site(state.clone()).await;
     let (_dir, data) = tmp();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let (cron, _) = setup(cfg, db, &data, "");
     let reply = run(&cron, "parse", "").await;
     assert_eq!(reply.status, 500);

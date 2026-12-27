@@ -35,7 +35,9 @@ use tokio::sync::watch;
 use ulov_cron::go_decode_struct;
 use ulov_cron::gojson::{self, GoDecode, decode_first};
 use ulov_filedb::gostr::equal_fold;
-use ulov_filedb::{Db, GoTime, Torrent, as_int, as_string, gotime, name_to_hash, recompute_voices};
+use ulov_filedb::{
+    Db, DbError, GoTime, Torrent, as_int, as_string, gotime, name_to_hash, recompute_voices,
+};
 
 /// `User-Agent` запросов — тот же, что у Go: по нему удалённый сервер может
 /// отличать синхронизацию в своём журнале.
@@ -477,9 +479,7 @@ impl SyncClient {
                 let last_file_time = root.collections[root.collections.len() - 1].value.file_time;
                 let db = self.db.clone();
                 let collections = root.collections;
-                let Ok(report) =
-                    tokio::task::spawn_blocking(move || apply_page(&db, collections)).await
-                else {
+                let Some(report) = applied(move || apply_page(&db, collections)).await else {
                     break;
                 };
                 if report.filtered_tracker > 0 || report.filtered_sport > 0 {
@@ -512,8 +512,7 @@ impl SyncClient {
                     if last_save.elapsed() > Duration::from_secs(5 * 60) {
                         last_save = Instant::now();
                         let db = self.db.clone();
-                        let _ =
-                            tokio::task::spawn_blocking(move || db.save_changes_to_file()).await;
+                        applied(move || db.checkpoint()).await;
                         write_int64_file(&last_path, lastsync);
                         tracing::info!("sync: saved state (lastsync.txt)");
                     }
@@ -550,9 +549,7 @@ impl SyncClient {
                     .unwrap_or(gotime::ZERO);
                 let db = self.db.clone();
                 let entries = root.torrents;
-                let Ok(added) =
-                    tokio::task::spawn_blocking(move || apply_v1_page(&db, entries)).await
-                else {
+                let Some(added) = applied(move || apply_v1_page(&db, entries)).await else {
                     break;
                 };
                 cycle.imported += added;
@@ -562,11 +559,9 @@ impl SyncClient {
                 }
             }
         }
+        // Курсор не должен обогнать записанное, если отключат питание.
         let db = self.db.clone();
-        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || db.save_changes_to_file_now()).await
-        {
-            tracing::warn!("sync: save: {e}");
-        }
+        applied(move || db.checkpoint()).await;
         write_int64_file(&last_path, lastsync);
         tracing::info!(
             "sync: end / {} (cycle added {} torrents in {:?})",
@@ -612,8 +607,7 @@ impl SyncClient {
             let collections = root.collections.len();
             let db = self.db.clone();
             let page = root.collections;
-            let Ok((stubs_total, added)) =
-                tokio::task::spawn_blocking(move || apply_spidr_page(&db, page)).await
+            let Some((stubs_total, added)) = applied(move || apply_spidr_page(&db, page)).await
             else {
                 break;
             };
@@ -647,6 +641,23 @@ impl SyncClient {
     }
 }
 
+/// Запись пачки в базу; не вышло — `None`, и причина в журнале.
+async fn applied<T: Send + 'static>(
+    page: impl FnOnce() -> Result<T, DbError> + Send + 'static,
+) -> Option<T> {
+    match tokio::task::spawn_blocking(page).await {
+        Ok(Ok(done)) => Some(done),
+        Ok(Err(e)) => {
+            tracing::error!("sync: {e}");
+            None
+        }
+        Err(e) => {
+            tracing::error!("sync: {e}");
+            None
+        }
+    }
+}
+
 /// Озвучки записи, которую сервер прислал с дорожками. Своих `Data/tracks` у
 /// клиента нет, а сервер мог посчитать озвучки до того, как узнал дорожки, и
 /// тогда названий аудиодорожек в них нет: и Go, и C# добавляют `ffprobe` к уже
@@ -662,18 +673,27 @@ fn voices_from_tracks(t: &mut Torrent) {
 
 /// `importCollection`: записи кладутся в бакет ключа коллекции как есть,
 /// время индекса — сейчас (курсор у следующего клиента должен двигаться).
-fn import_collection(db: &Db, key: &str, mut records: BTreeMap<String, Option<Torrent>>) {
+fn import_collection(
+    db: &Db,
+    key: &str,
+    mut records: BTreeMap<String, Option<Torrent>>,
+) -> Result<(), DbError> {
     records.values_mut().flatten().for_each(voices_from_tracks);
-    let Ok((mut bucket, guard)) = db.open_read_or_empty_locked(key) else {
-        return;
+    let Some(mut draft) = readable(db.open_draft(key)) else {
+        return Ok(());
     };
-    bucket.extend(records.into_iter().map(|(url, t)| (url, t.map(Arc::new))));
-    db.save_bucket_locked(&guard, key, bucket, GoTime::now());
+    draft.extend(records.into_iter().map(|(url, t)| (url, t.map(Arc::new))));
+    db.save_draft(key, draft, GoTime::now())
+}
+
+/// Бакет, который не читается, пропускается: остальным он не мешает.
+fn readable<T>(bucket: Result<T, DbError>) -> Option<T> {
+    bucket.inspect_err(|e| tracing::warn!("sync: {e}")).ok()
 }
 
 /// `importTorrent`: ключ — из имени (или названия) и оригинала записи,
 /// время индекса — `updateTime` записи, иначе сейчас.
-fn import_torrent(db: &Db, mut t: Option<Torrent>, url: &str) {
+fn import_torrent(db: &Db, mut t: Option<Torrent>, url: &str) -> Result<(), DbError> {
     t.iter_mut().for_each(voices_from_tracks);
     let empty = Torrent::new();
     let r = t.as_ref().unwrap_or(&empty);
@@ -684,7 +704,7 @@ fn import_torrent(db: &Db, mut t: Option<Torrent>, url: &str) {
     // Пустой оригинал `name_to_hash` и так берёт из имени.
     let key = name_to_hash(&name, &as_string(r.get("originalname")));
     if key.trim().is_empty() || key == ":" {
-        return;
+        return Ok(());
     }
     let url = if url.is_empty() {
         as_string(r.get("url")).into_owned()
@@ -692,33 +712,38 @@ fn import_torrent(db: &Db, mut t: Option<Torrent>, url: &str) {
         url.to_string()
     };
     if url.is_empty() {
-        return;
+        return Ok(());
     }
     let mut ut = as_time(r.get("updateTime"));
     if ut.is_zero() {
         ut = GoTime::now();
     }
-    let Ok((mut bucket, guard)) = db.open_read_or_empty_locked(&key) else {
-        return;
+    let Some(mut draft) = readable(db.open_draft(&key)) else {
+        return Ok(());
     };
-    bucket.insert(url, t.map(Arc::new));
-    db.save_bucket_locked(&guard, &key, bucket, ut);
+    draft.insert(url, t.map(Arc::new));
+    db.save_draft(&key, draft, ut)
 }
 
 /// `UpdatePeers` C#: `sid` и `pir` усечённых записей — сохранённым записям
 /// бакета `key`. Бакета нет — ни одна не найдена.
-fn update_peers(db: &Db, key: &str, stubs: &[Torrent], filters: &Filters) -> StubReport {
+fn update_peers(
+    db: &Db,
+    key: &str,
+    stubs: &[Torrent],
+    filters: &Filters,
+) -> Result<StubReport, DbError> {
     let mut report = StubReport {
         stubs: stubs.len(),
         ..StubReport::default()
     };
     if key.is_empty() || !db.has_key(key) {
         report.not_found = stubs.len();
-        return report;
+        return Ok(report);
     }
-    let Ok((mut bucket, guard)) = db.open_read_or_empty_locked(key) else {
+    let Some((mut bucket, guard)) = readable(db.open_locked(key)) else {
         report.not_found = stubs.len();
-        return report;
+        return Ok(report);
     };
     let attempt = db.config().tracks_attempt;
     for stub in stubs {
@@ -735,13 +760,13 @@ fn update_peers(db: &Db, key: &str, stubs: &[Torrent], filters: &Filters) -> Stu
         }
     }
     if report.changed > 0 {
-        db.save_bucket_locked(&guard, key, bucket, GoTime::now());
+        db.save_bucket_locked(&guard, key, bucket, GoTime::now())?;
     }
-    report
+    Ok(report)
 }
 
 /// Одна коллекция v2: фильтры, усечённые записи, запись остальных.
-fn apply_collection(db: &Db, col: Collection, report: &mut BatchReport) {
+fn apply_collection(db: &Db, col: Collection, report: &mut BatchReport) -> Result<(), DbError> {
     let cfg = db.config();
     let filters = Filters {
         trackers: &cfg.sync_trackers,
@@ -779,32 +804,34 @@ fn apply_collection(db: &Db, col: Collection, report: &mut BatchReport) {
     if !stubs.is_empty() {
         report
             .stubs
-            .add(update_peers(db, &col.key, &stubs, &filters));
+            .add(update_peers(db, &col.key, &stubs, &filters)?);
     }
     if to_import.is_empty() {
-        return;
+        return Ok(());
     }
     report.imported += to_import.len();
     if col.key.is_empty() || col.key == ":" {
         for (url, t) in to_import {
-            import_torrent(db, t, &url);
+            import_torrent(db, t, &url)?;
         }
     } else {
-        import_collection(db, &col.key, to_import);
+        import_collection(db, &col.key, to_import)?;
     }
+    Ok(())
 }
 
-/// Пачка v2 целиком (в потоке для блокирующих задач: бакеты читаются с диска).
-fn apply_page(db: &Db, collections: Vec<Collection>) -> BatchReport {
+/// Пачка v2 целиком (в потоке для блокирующих задач). Ошибка записи — пачка не
+/// принята: курсор остаётся на ней.
+fn apply_page(db: &Db, collections: Vec<Collection>) -> Result<BatchReport, DbError> {
     let mut report = BatchReport::default();
     for col in collections {
-        apply_collection(db, col, &mut report);
+        apply_collection(db, col, &mut report)?;
     }
-    report
+    Ok(report)
 }
 
 /// Пачка spidr: усечённые записи — `UpdatePeers`, полные — `importTorrent`.
-fn apply_spidr_page(db: &Db, collections: Vec<Collection>) -> (StubReport, usize) {
+fn apply_spidr_page(db: &Db, collections: Vec<Collection>) -> Result<(StubReport, usize), DbError> {
     let cfg = db.config();
     let filters = Filters {
         trackers: &cfg.sync_trackers,
@@ -822,18 +849,18 @@ fn apply_spidr_page(db: &Db, collections: Vec<Collection>) -> (StubReport, usize
             }
         }
         if !stubs.is_empty() {
-            total.add(update_peers(db, &col.key, &stubs, &filters));
+            total.add(update_peers(db, &col.key, &stubs, &filters)?);
         }
         for (url, t) in full {
-            import_torrent(db, t, &url);
+            import_torrent(db, t, &url)?;
             added += 1;
         }
     }
-    (total, added)
+    Ok((total, added))
 }
 
 /// Пачка v1: фильтры, затем `importTorrent`. Возвращает число записанных.
-fn apply_v1_page(db: &Db, entries: Vec<V1Entry>) -> usize {
+fn apply_v1_page(db: &Db, entries: Vec<V1Entry>) -> Result<usize, DbError> {
     let cfg = db.config();
     let filters = Filters {
         trackers: &cfg.sync_trackers,
@@ -846,10 +873,10 @@ fn apply_v1_page(db: &Db, entries: Vec<V1Entry>) -> usize {
         {
             continue;
         }
-        import_torrent(db, entry.value.0, &entry.key);
+        import_torrent(db, entry.value.0, &entry.key)?;
         added += 1;
     }
-    added
+    Ok(added)
 }
 
 /// `SetPeers` (правило `sid`/`pir` из `MergeTorrent`): `ffprobe_tryingdata`

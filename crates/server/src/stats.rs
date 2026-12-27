@@ -64,10 +64,7 @@ fn collect(
     }
     let today = gotime::local_midnight_today();
     let mut rows: Vec<StatsRow> = Vec::new();
-    for item in s.db.unordered_master_entries() {
-        let Ok(bucket) = s.db.open_read_no_cache(&item.key) else {
-            continue;
-        };
+    for (_, bucket) in s.db.buckets() {
         for t in bucket.into_values().flatten() {
             let name = s_str(t.get("trackerName"));
             if name.trim().is_empty() || (!tracker.is_empty() && !equal_fold(name, tracker)) {
@@ -314,13 +311,10 @@ pub fn generate_stats_file(s: &Server) {
     let start = Instant::now();
     let today = gotime::local_midnight_today();
     let mut trackers: BTreeMap<String, TrackerStat> = BTreeMap::new();
-    for item in s.db.unordered_master_entries() {
+    for (_, bucket) in s.db.buckets() {
         if s.stopping.load(Ordering::SeqCst) {
             return;
         }
-        let Ok(bucket) = s.db.open_read_no_cache(&item.key) else {
-            continue;
-        };
         for t in bucket.into_values().flatten() {
             let name = s_str(t.get("trackerName")).trim().to_string();
             if name.is_empty() {

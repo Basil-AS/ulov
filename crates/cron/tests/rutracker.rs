@@ -449,10 +449,9 @@ fn take(state: &Shared) -> Value {
 }
 
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -584,7 +583,7 @@ async fn matches_go_parser() {
     std::fs::create_dir_all(data.join("temp")).unwrap();
     std::fs::write(data.join("temp/rutracker_taskParse.json"), PLANTED_TASKS).unwrap();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let (cron, fetcher) = setup(cfg.clone(), db.clone(), &data, "");
     let start = GoTime::now();
     let ops = &want["ops"];
@@ -781,7 +780,7 @@ async fn a_site_in_utf8_is_read_the_same() {
         .await;
         let (_dir, data) = tmp();
         let cfg = config(&host, "stub-user", "stub pass&=");
-        let db = Arc::new(Db::new(cfg.clone(), &data));
+        let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
         let (cron, _) = setup(cfg, db.clone(), &data, "");
         let r = run(&cron, "parse", "").await;
         got.push((r.body["added"].clone(), utf8::titles(&db)));
@@ -803,14 +802,14 @@ async fn forum_507_rows_are_stored_as_serials() {
     let host = serve_site(state.clone()).await;
     let (_dir, data) = tmp();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let (cron, _) = setup(cfg, db.clone(), &data, "bb_session=stub");
     let reply = run(&cron, "parse", "").await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(reply.body["by_category"]["507"], 1);
     let url = format!("{host}/forum/viewtopic.php?t=50701");
     let key = "теориябольшоговзрыва:thebigbangtheory";
-    let bucket = db.open_read_no_cache(key).unwrap();
+    let bucket = db.open_read(key).unwrap();
     let row = bucket[&url].as_ref().unwrap();
     assert_eq!(row["types"], json!(["serial"]));
     assert_eq!(row["name"], "Теория большого взрыва");
@@ -864,7 +863,7 @@ async fn error_replies_carry_the_login_status() {
     let host = serve_site(state.clone()).await;
     let (_dir, data) = tmp();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let (cron, _) = setup(cfg, db, &data, "");
     let reply = run(&cron, "parse", "").await;
     assert_eq!(reply.status, 500);

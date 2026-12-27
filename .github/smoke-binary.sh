@@ -4,8 +4,12 @@
 # Вызов: .github/smoke-binary.sh БИНАРНИК
 set -euo pipefail
 binary=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+old_base=$(cd "$(dirname "$0")" && pwd)/../crates/filedb/tests/golden/fdb
 dir=$(mktemp -d)
 cd "$dir"
+# База прежних версий: при первом запуске она переносится в ulov.db.
+mkdir Data
+cp -r "$old_base" Data/fdb
 "$binary" --version
 "$binary" > server.log 2>&1 &
 pid=$!
@@ -36,9 +40,15 @@ curl -fsS -o backup.tar.gz http://127.0.0.1:9117/admin/backup
 tar -tzf backup.tar.gz | grep init.yaml
 ls Data
 "$binary" maintain | grep 'clean: no unreadable buckets'
+grep -E 'moved [1-9][0-9]* releases' server.log
+for _ in $(seq 20); do
+    if ls Data/backup/ulov-*.db 2> /dev/null; then break; fi
+    sleep 1
+done
+ls Data/backup/ulov-*.db > /dev/null
 if [[ ${RUNNER_OS:-} != Windows ]]; then
     kill -TERM "$pid"
     wait "$pid"
-    grep 'database saved successfully' server.log
+    grep 'Ulov stopped' server.log
 fi
 echo "бинарник работает"

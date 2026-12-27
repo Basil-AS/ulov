@@ -77,7 +77,7 @@ fn server(data: &Path, host: &str, delay_ms: i64) -> Arc<Server> {
     cfg.trackers.mazepa.host = host.into();
     cfg.trackers.mazepa.parse_delay = 0;
     cfg.trackers.bitru.host = host.into();
-    let db = Arc::new(Db::new(cfg.clone(), data));
+    let db = Arc::new(Db::open(cfg.clone(), data).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), data, Arc::new(NoFlare));
     let version = VersionInfo {
         version: "t".into(),
@@ -170,7 +170,7 @@ async fn routes_reply_and_record() {
     // Без подключённых парсеров маршрутов нет.
     let bare = Server::new(
         ulov_config::Config::defaults(),
-        Arc::new(Db::new(ulov_config::Config::defaults(), dir.path())),
+        Arc::new(Db::open(ulov_config::Config::defaults(), dir.path()).unwrap()),
         Arc::new(TracksDb::new(dir.path())),
         VersionInfo {
             version: String::new(),

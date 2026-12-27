@@ -242,7 +242,7 @@ async fn catalog(broken: &'static str) -> (Parser, Arc<AtomicUsize>, tempfile::T
     let mut cfg = ulov_config::Config::defaults();
     cfg.trackers.rutor.host = host;
     cfg.trackers.rutor.parse_delay = 0;
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), Arc::new(NoFlare));
     let ctx = Arc::new(Ctx::new(cfg, db, fetcher, dir.path()));
     (Parser::new(ctx), hits, dir)

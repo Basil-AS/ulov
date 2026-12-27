@@ -92,7 +92,8 @@ fn put(db: &Db, name: &str, orig: &str, rows: &[(&str, &str, &str, &str)]) {
             (url, Some(t.into()))
         })
         .collect();
-    db.save_bucket(&name_to_hash(name, orig), bucket, GoTime::now());
+    db.save_bucket(&name_to_hash(name, orig), bucket, GoTime::now())
+        .unwrap();
 }
 
 fn server(dir: &Path, yaml: &str) -> Arc<Server> {
@@ -100,7 +101,7 @@ fn server(dir: &Path, yaml: &str) -> Arc<Server> {
     std::fs::create_dir_all(&data).unwrap();
     let (cfg, warnings) = ulov_config::parse(yaml);
     assert!(warnings.is_empty(), "{warnings:?}");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let tracks = Arc::new(TracksDb::new(&data));
     let version = VersionInfo {
         version: "dev".into(),

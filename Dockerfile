@@ -60,7 +60,8 @@ USER ulov
 WORKDIR /data
 VOLUME /data
 EXPOSE 9117
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+# Первый запуск на старой базе переносит её и только потом отвечает.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=600s --retries=3 \
     CMD curl -fsS -o /dev/null http://127.0.0.1:9117/health
 # Chrome оставляет процессы, которые подбирает только init.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ulov"]

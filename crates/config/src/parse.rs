@@ -34,6 +34,14 @@ fn list_key(k: &str) -> Option<ListTarget> {
     }
 }
 
+/// Секция `evercache` старых файлов. Кэша больше нет, но `validHour: 0` ещё и снимал
+/// предел чтения и включал список живых трекеров: теперь это `maxreadfile: 0` и
+/// `trackerslist`.
+struct OldCache {
+    enable: bool,
+    valid_hour: i64,
+}
+
 /// Разбирает `text` поверх `cfg` и возвращает предупреждения о нечитаемых значениях
 /// (текст как у jacred-go). Ключи, которых нет в файле, сохраняют значения из `cfg`.
 pub fn parse_into(text: &str, cfg: &mut Config) -> Vec<String> {
@@ -45,6 +53,10 @@ pub fn parse_into(text: &str, cfg: &mut Config) -> Vec<String> {
     let mut section = String::new();
     let mut in_tracker_login = false;
     let mut list_target = ListTarget::None;
+    let mut old_cache = OldCache {
+        enable: true,
+        valid_hour: 1,
+    };
 
     for raw_line in text.split('\n') {
         let raw = raw_line.trim_end_matches(['\u{feff}', ' ', '\t']);
@@ -156,16 +168,9 @@ pub fn parse_into(text: &str, cfg: &mut Config) -> Vec<String> {
             let (k, v) = split_kv(trimmed);
             let handled = match section.as_str() {
                 "evercache" => {
-                    let e = &mut cfg.evercache;
                     match k {
-                        "enable" => e.enable = parse_bool_at("evercache", k, v, &mut warn),
-                        "validHour" => e.valid_hour = parse_int_at("evercache", k, v, &mut warn),
-                        "maxOpenWriteTask" => {
-                            e.max_open_write_task = parse_int_at("evercache", k, v, &mut warn)
-                        }
-                        "dropCacheTake" => {
-                            e.drop_cache_take = parse_int_at("evercache", k, v, &mut warn)
-                        }
+                        "enable" => old_cache.enable = unquote(v) == "true",
+                        "validHour" => old_cache.valid_hour = unquote(v).parse().unwrap_or(1),
                         _ => {}
                     }
                     true
@@ -238,6 +243,10 @@ pub fn parse_into(text: &str, cfg: &mut Config) -> Vec<String> {
                 ListTarget::ProxyList | ListTarget::None => {}
             }
         }
+    }
+    if old_cache.enable && old_cache.valid_hour <= 0 {
+        cfg.max_read_file = 0;
+        cfg.trackers_list = true;
     }
     warn
 }
@@ -417,7 +426,6 @@ fn set_config_kv(cfg: &mut Config, k: &str, v: &str, warn: &mut Vec<String>) {
         "logFdbRetentionDays" => cfg.log_fdb_retention_days = num(),
         "logFdbMaxSizeMb" => cfg.log_fdb_max_size_mb = num(),
         "logFdbMaxFiles" => cfg.log_fdb_max_files = num(),
-        "fdbPathLevels" => cfg.fdb_path_levels = num(),
         "syncapi" => cfg.sync_api = unquote(v),
         "maxreadfile" => cfg.max_read_file = num(),
         "timeStatsUpdate" => cfg.time_stats_update = num(),
@@ -439,6 +447,7 @@ fn set_config_kv(cfg: &mut Config, k: &str, v: &str, warn: &mut Vec<String>) {
                 "opensync_v1" => &mut cfg.open_sync_v1,
                 "syncsport" => &mut cfg.sync_sport,
                 "syncspidr" => &mut cfg.sync_spidr,
+                "trackerslist" => &mut cfg.trackers_list,
                 "tracks" => &mut cfg.tracks,
                 "trackslog" => &mut cfg.tracks_log,
                 _ => return,

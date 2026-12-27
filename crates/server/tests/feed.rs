@@ -15,7 +15,7 @@ use ulov_server::{Request, Server, VersionInfo};
 fn server(dir: &Path, yaml: &str) -> Arc<Server> {
     let (cfg, warnings) = ulov_config::parse(yaml);
     assert!(warnings.is_empty(), "{warnings:?}");
-    let db = Arc::new(Db::new(cfg.clone(), dir));
+    let db = Arc::new(Db::open(cfg.clone(), dir).unwrap());
     let version = VersionInfo {
         version: "t".into(),
         git_sha: "t".into(),
@@ -48,7 +48,7 @@ fn put(s: &Server, id: &str, tracker: &str, types: &[&str], minute: u32, extra: 
     let at = gotime::parse_rfc3339_strict(t["updateTime"].as_str().unwrap()).unwrap();
     let mut bucket: Bucket = s.db.open_read(&key).unwrap_or_default();
     bucket.insert(url, Some(t.into()));
-    s.db.save_bucket(&key, bucket, at);
+    s.db.save_bucket(&key, bucket, at).unwrap();
 }
 
 async fn body(s: &Arc<Server>, target: &str) -> String {

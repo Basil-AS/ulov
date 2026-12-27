@@ -394,10 +394,9 @@ fn tasks_file(dir: &Path) -> Value {
 
 /// Бакеты в виде эталона, как `dumpBuckets`.
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -457,7 +456,7 @@ async fn matches_go_parser() {
     let host = serve_site(site.clone()).await;
     let root = tempfile::tempdir().unwrap();
     let work = root.path().to_path_buf();
-    let db = Arc::new(Db::new(config(&host), &work));
+    let db = Arc::new(Db::open(config(&host), &work).unwrap());
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -692,7 +691,7 @@ async fn delays_between_pages() {
     let mut cfg = config(&host);
     cfg.trackers.selezen.cookie = "PHPSESSID=cfg".into();
     cfg.trackers.selezen.parse_delay = 500;
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     // Задачи — страницы 1 и 2.
     std::fs::create_dir_all(root.path().join("temp")).unwrap();
     std::fs::write(
@@ -729,7 +728,8 @@ async fn delays_between_pages() {
 }
 
 /// Записи, которые прежние версии (и Go) завели под именем с сериями, проход по базе
-/// сводит в одну под верным именем, вместе с той, что принёс парсер.
+/// сводит в одну под верным именем. Копии раздачи, которая есть на странице, убирает уже
+/// сам парсер.
 #[tokio::test(flavor = "multi_thread")]
 async fn old_copies_are_merged() {
     let site = Arc::new(Mutex::new(Site {
@@ -740,7 +740,7 @@ async fn old_copies_are_merged() {
     }));
     let host = serve_site(site.clone()).await;
     let root = tempfile::tempdir().unwrap();
-    let db = Arc::new(Db::new(config(&host), root.path()));
+    let db = Arc::new(Db::open(config(&host), root.path()).unwrap());
     let old = |host: &str, id: i64, original: &str, created: &str| {
         let url = format!("{host}/relizy-ot-selezen/{id}-ted-lasso.html");
         let row = json!({
@@ -751,7 +751,7 @@ async fn old_copies_are_merged() {
         });
         let key = ulov_filedb::name_to_hash("Тед Лассо", original);
         let bucket = [(url, Some(Arc::new(row.as_object().unwrap().clone())))].into();
-        db.save_bucket(&key, bucket, GoTime::now());
+        db.save_bucket(&key, bucket, GoTime::now()).unwrap();
     };
     // Раздача со страницы и раздача, которой на ней уже нет.
     let (club, moved) = ("https://selezen.club", "https://use.selezen.club");
@@ -772,8 +772,8 @@ async fn old_copies_are_merged() {
         (&json!(10), &json!(0)),
         "{reply}"
     );
-    let done = db.tidy(&AtomicBool::new(false)).unwrap();
-    assert_eq!((done.renamed, done.outdated), (4, 3));
+    let done = db.tidy(&AtomicBool::new(false)).unwrap().unwrap();
+    assert_eq!((done.renamed, done.outdated), (2, 1));
     let keys: Vec<String> = db
         .master_entries()
         .into_keys()

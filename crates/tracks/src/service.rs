@@ -147,7 +147,7 @@ mod tests {
     /// `failures` — сколько первых подготовок не удастся.
     fn bed(enabled: bool, failures: usize) -> Bed {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Db::new(config(enabled), dir.path()));
+        let db = Arc::new(Db::open(config(enabled), dir.path()).unwrap());
         let now = ulov_filedb::gotime::format_rfc3339_utc(GoTime::now());
         let record = serde_json::json!({
             "url": "http://a/1", "title": "a", "name": "a", "originalname": "a",
@@ -159,7 +159,7 @@ mod tests {
             "http://a/1".to_owned(),
             record.as_object().cloned().map(Arc::new),
         )];
-        db.save_bucket("a:a", bucket.into(), GoTime::now());
+        db.save_bucket("a:a", bucket.into(), GoTime::now()).unwrap();
         let (stop, stop_rx) = watch::channel(false);
         let (prepared, analyses) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
         let live: Arc<Mutex<std::sync::Weak<Endless>>> = Arc::default();

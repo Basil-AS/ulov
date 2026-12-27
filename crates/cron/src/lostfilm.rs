@@ -15,11 +15,14 @@ use serde_json::{Value, json};
 use ulov_config::TrackerSettings;
 use ulov_filedb::gostr;
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::{Draft, Torrent, as_string, merge_torrent, name_to_hash};
+use ulov_filedb::{
+    Db, DbError, Draft, Torrent, as_string, merge_torrent, name_to_hash, search_name,
+};
 
 use crate::gojson::go_lossy_utf8;
 use crate::goregex::re;
 use crate::record::TorrentRecord;
+use crate::save::in_background;
 use crate::text::html_unescape;
 use crate::torrent::torrent_to_magnet_no_trackers;
 use crate::{CronError, Ctx, ParserLog, Reply, RunFlag};
@@ -68,6 +71,7 @@ go_re!(
 );
 go_re!(SEASON_QUERY, r"[?&]s=(\d+)");
 go_re!(SERIES_KEY, r"^series/([^/]+)(?:/|$)");
+go_re!(SERIES_PATH, r"/series/([^/]+)/");
 
 /// Точный ответ `ParseResult` LostFilm: в отличие от общего результата у него
 /// есть счётчики cache/magnet/pages и все нулевые поля сериализуются.
@@ -457,15 +461,11 @@ impl Parser {
         Ok((items, "ok".into()))
     }
 
-    /// Статистика по текущему индексу памяти. В отличие от Go здесь нельзя
-    /// вызывать `rebuild_indexes`: он заменил бы живой индекс старым дисковым.
+    /// Сколько раздач LostFilm в базе с magnet и без.
     pub fn stats(&self) -> StatsResult {
         let mut out = StatsResult::default();
         let mut with_lostfilm = Vec::new();
-        for key in self.ctx.db.sorted_master_keys() {
-            let Ok(bucket) = self.ctx.db.open_read_no_cache(&key) else {
-                continue;
-            };
+        for (item, bucket) in self.ctx.db.buckets() {
             let mut found = false;
             for torrent in bucket.values().flatten() {
                 if !gostr::equal_fold(&as_string(torrent.get("trackerName")), TRACKER) {
@@ -478,9 +478,11 @@ impl Parser {
                 }
             }
             if found {
-                with_lostfilm.push(key.to_string());
+                with_lostfilm.push(item.key.to_string());
             }
         }
+        // Обход идёт не по порядку ключей.
+        with_lostfilm.sort_unstable();
         out.without_magnet = out.total - out.with_magnet;
         out.keys_count = with_lostfilm.len();
         if with_lostfilm.len() > 50 {
@@ -636,6 +638,10 @@ impl Parser {
         let mut buckets: BTreeMap<String, Draft> = BTreeMap::new();
         let mut changed: BTreeMap<String, GoTime> = BTreeMap::new();
         for mut incoming in torrents {
+            if !has_ru_name(&incoming) {
+                let db = self.ctx.db.clone();
+                incoming = in_background(move || with_known_name(&db, incoming)).await?;
+            }
             let key = name_to_hash(
                 &as_string(incoming.get("name")),
                 &as_string(incoming.get("originalname")),
@@ -645,12 +651,7 @@ impl Parser {
                 continue;
             }
             if !buckets.contains_key(&key) {
-                let db = self.ctx.db.clone();
-                let load_key = key.clone();
-                let bucket = tokio::task::spawn_blocking(move || db.open_draft(&load_key))
-                    .await
-                    .map_err(|e| CronError::new(e.to_string()))?
-                    .map_err(|e| CronError::new(e.to_string()))?;
+                let bucket = self.ctx.open_draft(&key).await?;
                 buckets.insert(key.clone(), bucket);
             }
             let url = as_string(incoming.get("url")).trim().to_string();
@@ -728,16 +729,7 @@ impl Parser {
                 saved.updated += 1;
             }
         }
-        let db = self.ctx.db.clone();
-        tokio::task::spawn_blocking(move || {
-            for (key, when) in changed {
-                if let Some(bucket) = buckets.remove(&key) {
-                    db.save_draft(&key, bucket, when);
-                }
-            }
-        })
-        .await
-        .map_err(|e| CronError::new(e.to_string()))?;
+        self.ctx.save_drafts(buckets, changed).await?;
         Ok(saved)
     }
 
@@ -1282,6 +1274,43 @@ pub fn dedupe_list_by_url(list: Vec<Torrent>) -> Vec<Torrent> {
         }
     }
     by_url.into_values().collect()
+}
+
+/// Русское имя сериала бывает не на каждой странице. Осознанное отличие от Go: тогда
+/// оно берётся у серий, которые уже записаны, — иначе новая копия серии вытеснит ту,
+/// у которой имя есть.
+fn with_known_name(db: &Db, mut t: Torrent) -> Result<Torrent, DbError> {
+    let series = |t: &Torrent| Some(SERIES_PATH.captures(&as_string(t.get("url")))?[1].to_owned());
+    let Some(slug) = series(&t) else {
+        return Ok(t);
+    };
+    let original = search_name(&as_string(t.get("originalname")));
+    let mut known: Option<Arc<Torrent>> = None;
+    for key in db.matching_shard_keys(&[&original], false, 0) {
+        for other in db.open_read(&key)?.into_values().flatten() {
+            if as_string(other.get("trackerName")) == TRACKER
+                && has_ru_name(&other)
+                && series(&other).as_ref() == Some(&slug)
+                && known
+                    .as_deref()
+                    .is_none_or(|k| file_time(k) < file_time(&other))
+            {
+                known = Some(other);
+            }
+        }
+    }
+    if let Some(known) = known {
+        let names = |t: &Torrent| {
+            let name = |field| as_string(t.get(field)).into_owned();
+            format!("{} / {} / ", name("name"), name("originalname"))
+        };
+        let title = as_string(t.get("title")).replacen(&names(&t), &names(&known), 1);
+        t.insert("title".into(), title.into());
+        for field in ["name", "originalname"] {
+            copy_field(&mut t, &known, field, true);
+        }
+    }
+    Ok(t)
 }
 
 fn has_ru_name(torrent: &Torrent) -> bool {

@@ -138,7 +138,7 @@ fn setup(host: &str, password: &str, data: &Path) -> (Arc<Cron>, Arc<Db>) {
     cfg.trackers.mazepa.login.u = "stub-user".into();
     cfg.trackers.mazepa.login.p = password.into();
     cfg.trackers.mazepa.parse_delay = 0;
-    let db = Arc::new(Db::new(cfg.clone(), data));
+    let db = Arc::new(Db::open(cfg.clone(), data).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), data, Arc::new(NoFlare));
     let cron = Cron::new(cfg, db.clone(), fetcher, data);
     // 300 мс после каждого .torrent и 800 мс между страницами — зашиты в
@@ -159,10 +159,9 @@ async fn run(cron: &Cron, op: &str, query: &str) -> ulov_cron::Reply {
 
 /// Бакеты базы в виде эталона: адрес сервера — http://HOST, «сейчас» замаскировано.
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");

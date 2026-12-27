@@ -16,7 +16,7 @@ use ulov_server::{Request, Response, Server, VersionInfo};
 fn server(dir: &Path) -> Arc<Server> {
     std::fs::create_dir_all(dir.join("temp")).unwrap();
     let (cfg, _) = ulov_config::parse("");
-    let db = Arc::new(Db::new(cfg.clone(), dir));
+    let db = Arc::new(Db::open(cfg.clone(), dir).unwrap());
     let tracks = Arc::new(TracksDb::new(dir));
     let version = VersionInfo {
         version: "dev".into(),
@@ -156,7 +156,8 @@ async fn a_torrent_created_at_midnight_is_new_today() {
         });
         bucket.insert(url.into(), Some(t.as_object().unwrap().clone().into()));
     }
-    s.db.save_bucket("полночь:midnight", bucket, midnight);
+    s.db.save_bucket("полночь:midnight", bucket, midnight)
+        .unwrap();
     ulov_server::stats::generate_stats_file(&s);
     let stats: serde_json::Value =
         serde_json::from_slice(&std::fs::read(tmp.path().join("temp/stats.json")).unwrap())
@@ -189,7 +190,8 @@ async fn the_newest_of_many() {
             let t = json!({"trackerName": "many", "url": url, "createTime": at, "updateTime": at});
             bucket.insert(url, Some(t.as_object().unwrap().clone().into()));
         }
-        s.db.save_bucket(&format!("много{part}:many"), bucket, GoTime::now());
+        s.db.save_bucket(&format!("много{part}:many"), bucket, GoTime::now())
+            .unwrap();
     }
     let mut want: Vec<i64> = (0..2600).collect();
     want.sort_by_key(|n| (-seconds(*n), *n));
@@ -227,7 +229,7 @@ async fn a_stopping_server_drops_the_stats_pass() {
         "http://edge.test/1".to_string(),
         Some(t.as_object().unwrap().clone().into()),
     )]);
-    s.db.save_bucket("а:b", bucket, GoTime::now());
+    s.db.save_bucket("а:b", bucket, GoTime::now()).unwrap();
     let path = tmp.path().join("temp/stats.json");
     std::fs::write(&path, "прежний").unwrap();
     s.stop_background();

@@ -66,6 +66,18 @@ pub fn to_file_time_utc(t: GoTime) -> i64 {
     (i128::from(t.secs) * 10_000_000 + i128::from(t.nanos / 100) + TICKS_BETWEEN_EPOCHS) as i64
 }
 
+/// Обратное [`to_file_time_utc`]; 0 — нулевое время.
+pub fn from_file_time_utc(ft: i64) -> GoTime {
+    if ft == 0 {
+        return ZERO;
+    }
+    let ticks = i128::from(ft) - TICKS_BETWEEN_EPOCHS;
+    GoTime {
+        secs: ticks.div_euclid(10_000_000) as i64,
+        nanos: ticks.rem_euclid(10_000_000) as u32 * 100,
+    }
+}
+
 /// Переводит FILETIME, посчитанный от эпохи C# `DateTime` (0001 год), к эпохе
 /// Windows. Значения не больше 5e17 считаются уже правильными. `NormalizeFileTime`.
 pub fn normalize_file_time(ft: i64) -> i64 {

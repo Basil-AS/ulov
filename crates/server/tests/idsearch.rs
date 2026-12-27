@@ -58,7 +58,7 @@ async fn start(dir: &Path, yaml: &str) -> (Arc<Server>, Arc<Api>) {
 
     let (cfg, warnings) = ulov_config::parse(yaml);
     assert!(warnings.is_empty(), "{warnings:?}");
-    let db = Arc::new(Db::new(cfg.clone(), dir));
+    let db = Arc::new(Db::open(cfg.clone(), dir).unwrap());
     let tracks = Arc::new(TracksDb::new(dir));
     let version = VersionInfo {
         version: "t".into(),
@@ -121,7 +121,7 @@ fn put_record(db: &Db, t: Torrent) {
     let key = name_to_hash(&text("name"), &text("originalname"));
     let mut bucket: Bucket = db.open_read(&key).unwrap_or_default();
     bucket.insert(text("url"), Some(t.into()));
-    db.save_bucket(&key, bucket, GoTime::now());
+    db.save_bucket(&key, bucket, GoTime::now()).unwrap();
 }
 
 fn put(s: &Server, rows: &[(&str, &str, &str, &str, i64, &str)]) {

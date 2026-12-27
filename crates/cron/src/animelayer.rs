@@ -532,15 +532,9 @@ impl Parser {
                 continue;
             }
             if !buckets.contains_key(&key) {
-                let db = self.ctx.db.clone();
-                let k = key.clone();
-                let loaded = tokio::task::spawn_blocking(move || db.open_draft(&k)).await;
-                match loaded {
-                    Ok(Ok(b)) => {
-                        buckets.insert(key.clone(), b);
-                    }
-                    Ok(Err(e)) => return (n, Some(CronError::new(e.to_string()))),
-                    Err(e) => return (n, Some(CronError::new(e.to_string()))),
+                match self.ctx.open_draft(&key).await {
+                    Ok(b) => _ = buckets.insert(key.clone(), b),
+                    Err(e) => return (n, Some(e)),
                 }
             }
             let (exists, existing) = match buckets[&key].get(&row.url) {
@@ -637,19 +631,10 @@ impl Parser {
                 n.updated += 1;
             }
         }
-        let db = self.ctx.db.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            for (key, when) in changed {
-                if let Some(b) = buckets.remove(&key) {
-                    db.save_draft(&key, b, when);
-                }
-            }
-        })
-        .await;
-        if let Err(e) = saved {
-            return (n, Some(CronError::new(e.to_string())));
+        match self.ctx.save_drafts(buckets, changed).await {
+            Ok(()) => (n, abort),
+            Err(e) => (n, Some(e)),
         }
-        (n, abort)
     }
 }
 

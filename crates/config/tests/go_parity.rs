@@ -50,9 +50,7 @@ Rutor:                    # 11 categories
     assert_eq!(cfg.max_read_file, 50);
     assert_eq!(cfg.time_stats_update, 90);
     assert_eq!(cfg.sync_api, "");
-    assert!(cfg.evercache.enable);
-    assert_eq!(cfg.evercache.valid_hour, 1);
-    assert_eq!(cfg.evercache.max_open_write_task, 500);
+    assert!(!cfg.trackers_list);
     assert_eq!(
         (cfg.tracks_interval.task0, cfg.tracks_interval.task1),
         (180, 60)
@@ -137,7 +135,6 @@ Kinozal:
     for want in [
         r#"listenport: "91l7""#,
         r#"logParsers: "yes""#,
-        r#"evercache.validHour: "two""#,
         r#"tracksinterval.task0: "ninety""#,
         r#"flaresolverr_go.headless: "1""#,
         r#"Rutor.parseDelay: "700O""#,
@@ -150,6 +147,36 @@ Kinozal:
         "корректный reqMinute дал предупреждение:\n{out}"
     );
     assert_eq!(cfg.trackers.rutor.parse_delay, 0);
+}
+
+/// `evercache` больше нет, но у старых файлов её смысл прежний: `validHour: 0`
+/// снимает предел чтения и включает список живых трекеров.
+#[test]
+fn the_old_cache_section_keeps_its_meaning() {
+    for (src, want) in [
+        ("", (200, false)),
+        ("evercache:\n  enable: true\n  validHour: 1\n", (200, false)),
+        (
+            "evercache:\n  enable: false\n  validHour: 0\n",
+            (200, false),
+        ),
+        ("evercache:\n  validHour: 0\n", (0, true)),
+        (
+            "evercache:\n  enable: true # on\n  validHour: -1\nmaxreadfile: 50\n",
+            (0, true),
+        ),
+        (
+            "evercache:\n  validHour: two\n  maxOpenWriteTask: x\n",
+            (200, false),
+        ),
+        ("trackerslist: true\nmaxreadfile: 0\n", (0, true)),
+    ] {
+        let (cfg, warnings) = parse(src);
+        assert_eq!((cfg.max_read_file, cfg.trackers_list), want, "{src}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (again, _) = parse(&marshal_yaml(&cfg));
+        assert_eq!((again.max_read_file, again.trackers_list), want, "{src}");
+    }
 }
 
 // Корректный конфиг не должен давать предупреждений: они полезны, только пока редки.
@@ -396,7 +423,7 @@ fn overlay_null_semantics_match_go() {
     cfg.sync_trackers = vec!["Rutor".into()];
     cfg.flaresolverr_go.headless = Some(false);
     cfg.overlay_json(
-        br#"{"listenport": null, "synctrackers": null, "flaresolverr_go": {"headless": null}, "evercache": null}"#,
+        br#"{"listenport": null, "synctrackers": null, "flaresolverr_go": {"headless": null}, "torznab": null}"#,
     )
     .unwrap();
     assert_eq!(cfg.listen_port, 9117, "null для числа ничего не меняет");
@@ -406,7 +433,7 @@ fn overlay_null_semantics_match_go() {
         "null для headless — «по умолчанию»"
     );
     assert!(
-        cfg.evercache.enable,
+        cfg.torznab.enable,
         "null для вложенного объекта ничего не меняет"
     );
 }

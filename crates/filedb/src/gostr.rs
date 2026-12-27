@@ -54,6 +54,24 @@ pub fn upper1(c: char) -> char {
     }
 }
 
+/// Текст errno, как у `syscall.Errno.Error()`: строка strerror со строчной
+/// первой буквой и без «(os error N)».
+pub fn go_errno_text(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    let text = match e.raw_os_error() {
+        Some(code) => text
+            .strip_suffix(&format!(" (os error {code})"))
+            .unwrap_or(&text)
+            .to_string(),
+        None => text,
+    };
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_lowercase().chain(chars).collect(),
+        None => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

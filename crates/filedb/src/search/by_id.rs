@@ -57,15 +57,14 @@ impl Db {
 
         let exact = self.matching_shard_keys(&names, false, 0);
         let mut keys: Vec<Key> = exact.iter().cloned().collect();
-        keys.sort_unstable();
         // За приставкой ищутся только фильмы того же года (ниже), и лимит
         // чтения сначала достаётся точным совпадениям.
         if !series && titles.year > 0 {
             let prefixed = self.franchise_keys(&name, originals);
             keys.extend(prefixed.into_iter().filter(|key| !exact.contains(key)));
         }
-        if self.limit_reads() {
-            keys.truncate(self.max_read_file());
+        if self.read_limit() > 0 {
+            keys.truncate(self.read_limit());
         }
 
         let mut found = Collected::default();
@@ -109,9 +108,6 @@ impl Db {
     /// Голдфингер»): половина ключа — русская для `name`, оригинальная для
     /// `originals` — длиннее названия и кончается им. Двоеточия в ключе нет,
     /// поэтому записи проверяет ещё [`is_franchise_match`].
-    ///
-    /// Обход всех ключей, а не отдельный индекс по концу названия, как в C#: на
-    /// 200 тысячах ключей — около 20 мс, вдвое быстрее обычного поиска по тексту.
     fn franchise_keys(&self, name: &str, originals: &[&str]) -> BTreeSet<Key> {
         let long = |title: &str| title.chars().count() >= MIN_FRANCHISE_TITLE;
         // Половина ключа (0 — русская) и чем она должна кончаться.
@@ -122,10 +118,12 @@ impl Db {
         let behind = |halves: [&str; 2], (half, title): (usize, &str)| {
             halves[half].len() > title.len() && halves[half].ends_with(title)
         };
-        let keys = self.master_keys_where(|key| {
-            let halves = halves(key);
-            sides.iter().any(|side| behind(halves, *side))
-        });
+        let titles: Vec<&str> = sides.iter().map(|(_, title)| *title).collect();
+        let keys: Vec<Key> = self
+            .entries_with(&titles)
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
         let mut out = BTreeSet::new();
         for side in sides {
             let found = keys.iter().filter(|key| behind(halves(key), side));
@@ -320,13 +318,14 @@ mod tests {
             unreachable!()
         };
         let bucket: Bucket = [(url, Some(t.into()))].into_iter().collect();
-        db.save_bucket(&name_to_hash(name, original), bucket, GoTime::now());
+        db.save_bucket(&name_to_hash(name, original), bucket, GoTime::now())
+            .unwrap();
     }
 
     fn db(dir: &std::path::Path, max_read_file: i64) -> Db {
         let mut cfg = Config::defaults();
         cfg.max_read_file = max_read_file;
-        Db::new(cfg, dir)
+        Db::open(cfg, dir).unwrap()
     }
 
     fn names(db: &Db, name: &str, original: &str, alternative: &str, year: i64) -> Vec<String> {
@@ -415,7 +414,7 @@ mod tests {
     fn the_read_limit_goes_to_exact_titles_first() {
         let tmp = tempfile::tempdir().unwrap();
         for (limit, want) in [
-            (0, &[][..]),
+            (0, &["Бонд: Голдфингер", "Голдфингер"][..]),
             (1, &["Голдфингер"][..]),
             (2, &["Бонд: Голдфингер", "Голдфингер"][..]),
         ] {

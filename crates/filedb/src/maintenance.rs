@@ -1,28 +1,26 @@
 //! Служебные обходы базы для `/dev/*`: `FindCorrupt`, `RemoveNullValues`,
 //! `FindDuplicateKeys`, `FindEmptySearchFields`, `MigrateTorrentToNewKey`
-//! (`filedb/admin.go`) и восстановление бакетов из ежедневных снимков
+//! (`filedb/admin.go`) и восстановление бакетов из ежедневных копий базы
 //! (`filedb/restore.go`).
 //!
 //! Ключи обходятся по порядку, записи бакета — по адресу. У Go это обход карт,
 //! поэтому выборки (`sample`) при числе находок больше размера выборки у него
 //! случайны, а здесь — первые по порядку.
 
-use std::fs;
-use std::io;
-use std::path::Path;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::bucket::{self, BucketError, TMP_SUFFIX};
-use crate::db::Db;
-use crate::gotime::{self, GoTime};
-use crate::index::Key;
+use crate::backup::copies_of_days;
+use crate::db::{Db, whole};
+use crate::gostr;
+use crate::keys::Key;
+use crate::store::{Base, Change, DbError};
 use crate::value::{Torrent, as_string, torrent_time};
-use crate::{fsutil, gostr, read, write};
 
-/// Снимок одного дня для одного бакета (`SnapshotCandidate`).
+/// Копия бакета в базе одного из прошлых дней (`SnapshotCandidate`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SnapshotCandidate {
     pub date: String,
@@ -50,42 +48,6 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-/// Текст ошибки чтения бакета, как у Go: `open <путь>: <текст errno>` у ошибки
-/// файла; у порчи gzip и JSON — общее начало, а причина — от flate2 и serde.
-pub fn go_bucket_error(e: &BucketError) -> String {
-    match e {
-        // Каталог Go открывает, а ошибку даёт первое чтение (`gzip.NewReader`).
-        BucketError::Io { path, source } if source.kind() == io::ErrorKind::IsADirectory => {
-            format!(
-                "filedb: {p} is not readable as gzip: read {p}: {}",
-                go_errno_text(source),
-                p = path.display()
-            )
-        }
-        BucketError::Io { path, source } => {
-            format!("open {}: {}", path.display(), go_errno_text(source))
-        }
-        other => other.to_string(),
-    }
-}
-
-/// Текст errno, как у `syscall.Errno.Error()`: strerror со строчной первой буквой.
-pub fn go_errno_text(e: &io::Error) -> String {
-    let text = e.to_string();
-    let text = match e.raw_os_error() {
-        Some(code) => text
-            .strip_suffix(&format!(" (os error {code})"))
-            .unwrap_or(&text)
-            .to_string(),
-        None => text,
-    };
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(c) => c.to_lowercase().chain(chars).collect(),
-        None => text,
-    }
-}
-
 fn sample_entry(key: &str, url: &str, t: &Torrent, fields: &[&str]) -> Value {
     let mut m = Map::new();
     m.insert("fdbKey".into(), Value::String(key.to_owned()));
@@ -106,20 +68,8 @@ fn all_digits(s: &str) -> bool {
 }
 
 impl Db {
-    /// Ключи индекса по порядку (`UnorderedMasterEntries` без случайного порядка).
-    pub fn sorted_master_keys(&self) -> Vec<Key> {
-        let mut keys = self.master_keys_where(|_| true);
-        keys.sort_unstable();
-        keys
-    }
-
-    /// Есть ли у ключа сохранённая, но не записанная на диск версия.
-    pub fn has_unflushed(&self, key: &str) -> bool {
-        read(&self.dirty).contains_key(key)
-    }
-
-    /// `FindCorrupt`: бакеты, которые не читаются (нет файла — не порча), записи
-    /// `null` и записи без трекера, имени или оригинального имени.
+    /// `FindCorrupt`: бакеты, где хоть что-то не читается, записи `null`
+    /// и записи без трекера, имени или оригинального имени.
     pub fn find_corrupt(&self, sample_size: i64) -> Value {
         let sample_size = if sample_size <= 0 {
             20
@@ -133,18 +83,12 @@ impl Db {
         let (mut no_name, mut no_name_sample) = (0usize, Vec::new());
         let (mut no_orig, mut no_orig_sample) = (0usize, Vec::new());
         for key in self.sorted_master_keys() {
-            let bucket = match self.open_read_no_cache(&key) {
+            let bucket = match self.store.intact_bucket(&key) {
                 Ok(b) => b,
                 Err(e) => {
-                    if !e.is_not_found() {
-                        unreadable += 1;
-                        if unreadable_sample.len() < sample_size {
-                            unreadable_sample.push(json!({
-                                "fdbKey": key,
-                                "path": self.path_db(&key).display().to_string(),
-                                "error": go_bucket_error(&e),
-                            }));
-                        }
+                    unreadable += 1;
+                    if unreadable_sample.len() < sample_size {
+                        unreadable_sample.push(json!({"fdbKey": key, "error": e.to_string()}));
                     }
                     continue;
                 }
@@ -175,7 +119,7 @@ impl Db {
         }
         json!({
             "ok": true,
-            "totalFdbKeys": self.master_keys_where(|_| true).len(),
+            "totalFdbKeys": self.key_count(),
             "totalTorrents": total,
             "corrupt": {
                 "unreadableBucket": counted(unreadable, unreadable_sample),
@@ -188,45 +132,23 @@ impl Db {
     }
 
     /// `RemoveNullValues`: убирает записи `null`; возвращает (сколько записей,
-    /// сколько бакетов).
-    ///
-    /// Осознанные отличия от Go. Go пишет файл мимо несохранённой версии и кэша и
-    /// затем перечитывает индекс с диска (`RebuildIndexes`). Поэтому у бакета,
-    /// который ждёт записи, `null` возвращаются при ближайшей записи на диск, кэш
-    /// ещё отдаёт старую версию, а всё сохранённое после последней записи
-    /// `masterDb.bz` пропадает из поиска. Здесь бакет меняется под замком своего
-    /// ключа там, где лежит последняя версия, а индекс не трогается.
-    pub fn remove_null_values(&self) -> io::Result<(usize, usize)> {
+    /// сколько бакетов). Время ключей прежнее.
+    pub fn remove_null_values(&self) -> Result<(usize, usize), DbError> {
         let (mut removed, mut affected) = (0usize, 0usize);
-        for key in self.sorted_master_keys() {
-            let guard = self.lock_key(&key);
-            let path = self.path_db(&key);
-            let pending = read(&self.dirty).get(&*key).cloned();
-            let mut bucket = match &pending {
-                Some(b) => (**b).clone(),
-                None => match bucket::read_bucket_file(&path) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                },
-            };
-            let before = bucket.len();
-            bucket.retain(|_, t| t.is_some());
-            let here = before - bucket.len();
-            if here == 0 {
+        for (entry, bucket) in self.buckets() {
+            if bucket.values().all(Option::is_some) {
                 continue;
             }
-            if pending.is_some() {
-                write(&self.dirty).insert(key.to_string(), Arc::new(bucket));
-            } else {
-                bucket::write_bucket_file(&path, &bucket)?;
-            }
-            self.bucket_changed(&key, &path);
-            drop(guard);
-            removed += here;
+            let _guard = self.lock_key(&entry.key);
+            let bucket = self.open_read(&entry.key)?;
+            let nulls: BTreeMap<&str, Change<'_>> = bucket
+                .iter()
+                .filter(|(_, t)| t.is_none())
+                .map(|(url, _)| (url.as_str(), Change::Remove))
+                .collect();
+            self.save(&entry.key, &nulls, false, None)?;
+            removed += nulls.len();
             affected += 1;
-        }
-        if affected > 0 {
-            self.save_changes_to_file_now()?;
         }
         Ok((removed, affected))
     }
@@ -245,7 +167,7 @@ impl Db {
             if exclude_numeric && all_digits(name) {
                 continue;
             }
-            let Ok(bucket) = self.open_read_no_cache(&key) else {
+            let Ok(bucket) = self.open_read(&key) else {
                 continue;
             };
             if !tracker.is_empty()
@@ -273,7 +195,7 @@ impl Db {
         let (mut so, mut so_sample) = (0usize, Vec::new());
         let (mut both, mut both_sample) = (0usize, Vec::new());
         for key in self.sorted_master_keys() {
-            let Ok(bucket) = self.open_read_no_cache(&key) else {
+            let Ok(bucket) = self.open_read(&key) else {
                 continue;
             };
             for (url, t) in &bucket {
@@ -302,7 +224,7 @@ impl Db {
         }
         json!({
             "ok": true,
-            "totalFdbKeys": self.master_keys_where(|_| true).len(),
+            "totalFdbKeys": self.key_count(),
             "totalTorrents": total,
             "emptySearchFields": {
                 "emptySn": counted(sn, sn_sample),
@@ -327,11 +249,11 @@ impl Db {
         t: Arc<Torrent>,
         url_key: &str,
         new_key: &str,
-    ) -> Result<(), BucketError> {
+    ) -> Result<(), DbError> {
         if new_key.is_empty() || !new_key.contains(':') {
             return Ok(());
         }
-        let (mut bucket, guard) = self.open_read_or_empty_locked(new_key)?;
+        let (mut bucket, guard) = self.open_locked(new_key)?;
         let url = match as_string(t.get("url")) {
             u if u.is_empty() => url_key.to_owned(),
             u => u.into_owned(),
@@ -341,64 +263,34 @@ impl Db {
         }
         let at = torrent_time(&t, "updateTime");
         bucket.insert(url, Some(t));
-        self.save_bucket_locked(&guard, new_key, bucket, at);
-        Ok(())
+        self.save_bucket_locked(&guard, new_key, bucket, at)
     }
 
-    /// `SnapshotsForKey`: все снимки с этим бакетом, от новых к старым; у каждого —
-    /// читается ли копия и сколько в ней записей.
+    /// `SnapshotsForKey`: все копии базы с этим бакетом, от новых к старым; у
+    /// каждой — читается ли он и сколько в нём записей.
     pub fn snapshots_for_key(&self, key: &str) -> Vec<SnapshotCandidate> {
         let mut out = Vec::new();
-        let fdb = self.data_dir().join("fdb");
-        let live = self.path_db(key);
-        let Ok(rel) = live.strip_prefix(&fdb) else {
-            return out;
-        };
-        let root = self.data_dir().join("backup");
-        let Ok(entries) = fs::read_dir(&root) else {
-            return out;
-        };
-        let mut days: Vec<(String, GoTime)> = Vec::new();
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
+        for (date, path) in copies_of_days(self.data_dir()) {
+            let read = Base::open(&path).and_then(|copy| copy.intact_bucket(key));
+            let (records, error) = match read {
+                // В тот день этого имени ещё не было.
+                Ok(bucket) if bucket.is_empty() => continue,
+                Ok(bucket) => (bucket.len(), String::new()),
+                Err(e) => (0, e.to_string()),
             };
-            if !name.starts_with("fdb-") || name.ends_with(".partial") {
-                continue;
-            }
-            if let Some(t) = gotime::parse_dd_mm_yyyy(&name["fdb-".len()..]) {
-                days.push((name, t));
-            }
-        }
-        days.sort_by_key(|d| std::cmp::Reverse(d.1));
-        for (name, _) in days {
-            let path = root.join(&name).join(rel);
-            let mut c = SnapshotCandidate {
-                date: name["fdb-".len()..].to_owned(),
+            out.push(SnapshotCandidate {
+                date,
                 path: path.display().to_string(),
-                readable: false,
-                records: 0,
-                error: String::new(),
-            };
-            match bucket::read_bucket_file(&path) {
-                Ok(b) => {
-                    c.readable = true;
-                    c.records = b.len();
-                }
-                Err(e) => c.error = go_bucket_error(&e),
-            }
-            out.push(c);
+                readable: error.is_empty(),
+                records,
+                error,
+            });
         }
         out
     }
 
-    /// `RestoreBucketFromSnapshot`: кладёт бакет из снимка на место живого через
-    /// временный файл и переименование (никогда не пишет в живой файл: у него
-    /// может быть общий inode со снимком). Пустая `date` — самый новый снимок с
-    /// читаемой копией.
+    /// `RestoreBucketFromSnapshot`: бакет из копии базы — на место нынешнего. Пустая
+    /// `date` — самая новая копия, где он читается.
     pub fn restore_bucket_from_snapshot(
         &self,
         key: &str,
@@ -406,11 +298,6 @@ impl Db {
     ) -> Result<SnapshotCandidate, String> {
         if key.trim().is_empty() || !key.contains(':') {
             return Err("filedb: key required, format name:originalname".into());
-        }
-        if self.has_unflushed(key) {
-            return Err(format!(
-                "filedb: {key} has unflushed changes — run /jsondb/save first, or they would overwrite the restore"
-            ));
         }
         let pick = self
             .snapshots_for_key(key)
@@ -423,48 +310,22 @@ impl Db {
                 format!("filedb: no readable copy of {key} in snapshot {date}")
             });
         };
-        let live = self.path_db(key);
-        if let Some(dir) = live.parent() {
-            fsutil::create_dir_all(dir).map_err(|e| go_path_error("mkdir", dir, &e))?;
-        }
-        let tmp = fsutil::with_suffix(&live, TMP_SUFFIX);
-        let src = Path::new(&pick.path);
-        if let Err(e) = fsutil::copy_file_atomic(src, &tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(go_errno_text(&e));
-        }
-        if let Err(e) = bucket::read_bucket_file(&tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "filedb: restored copy did not read back, live bucket left alone: {}",
-                go_bucket_error(&e)
-            ));
-        }
-        // `os.Rename` Go поверх каталога не переименовывает, а отвечает EEXIST.
-        let renamed = if fs::symlink_metadata(&live).is_ok_and(|m| m.is_dir()) {
-            Err(io::Error::from_raw_os_error(libc_eexist()))
-        } else {
-            fs::rename(&tmp, &live)
+        let restore = || {
+            let bucket = Base::open(pick.path.as_ref())?.bucket(key)?;
+            let _guard = self.lock_key(key);
+            // Ключа в базе уже нет — время «сейчас».
+            self.save(key, &whole(&bucket), true, Some(self.key_time(key)))
         };
-        if let Err(e) = renamed {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "rename {} {}: {}",
-                tmp.display(),
-                live.display(),
-                go_errno_text(&e)
-            ));
-        }
-        self.bucket_changed(key, &live);
+        restore().map_err(|e| e.to_string())?;
         Ok(pick)
     }
 
-    /// `UnreadableKeys`: ключи, бакет которых не читается (то же множество, что
-    /// `unreadableBucket` в [`Db::find_corrupt`]). Нет файла — не порча.
+    /// `UnreadableKeys`: ключи, у которых не читается хоть одна запись (то же, что
+    /// `unreadableBucket` в [`Db::find_corrupt`]).
     pub fn unreadable_keys(&self) -> Vec<Key> {
         self.sorted_master_keys()
             .into_iter()
-            .filter(|k| matches!(self.open_read_no_cache(k), Err(e) if !e.is_not_found()))
+            .filter(|k| self.store.intact_bucket(k).is_err())
             .collect()
     }
 
@@ -491,14 +352,4 @@ impl Db {
             })
             .collect()
     }
-}
-
-/// EEXIST («file exists»).
-fn libc_eexist() -> i32 {
-    17
-}
-
-/// `*fs.PathError` Go: `<операция> <путь>: <текст errno>`.
-fn go_path_error(op: &str, path: &Path, e: &io::Error) -> String {
-    format!("{op} {}: {}", path.display(), go_errno_text(e))
 }

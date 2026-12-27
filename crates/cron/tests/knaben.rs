@@ -295,13 +295,12 @@ fn mask_time(v: &str, start: GoTime) -> Value {
 
 /// Бакеты и индекс, как `anilibertyDump` генератора.
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> (Value, Value) {
-    db.save_changes_to_file_now().unwrap();
     let mut buckets = serde_json::Map::new();
     let mut index = serde_json::Map::new();
     for (key, info) in db.master_entries() {
         let when = gotime::format_rfc3339_nano(info.update_time);
         index.insert(key.clone(), mask_time(&when, start));
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -337,7 +336,7 @@ async fn matches_go_parser() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().to_path_buf();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), &work));
+    let db = Arc::new(Db::open(cfg.clone(), &work).unwrap());
     let cron = setup(cfg.clone(), &db, &work);
     assert!(cron.has_route("knaben", "parse"));
     for op in ["parselatest", "parsealltask", "updatetasksparse"] {
@@ -450,14 +449,14 @@ async fn matches_go_parser() {
     let mut row = b[&url].as_deref().unwrap().clone();
     row.insert("types".into(), json!(["serial", "extra"]));
     b.insert(url, Some(row.into()));
-    db.save_bucket(&repeat, b, GoTime::now());
+    db.save_bucket(&repeat, b, GoTime::now()).unwrap();
     let upper = name_to_hash("Torrent Upper Scheme", "Torrent Upper Scheme");
     let mut b = db.open_read(&upper).unwrap();
     let url = "https://knaben.example/d/t06".to_string();
     let mut row = b[&url].as_deref().unwrap().clone();
     row.insert("magnet".into(), json!(""));
     b.insert(url, Some(row.into()));
-    db.save_bucket(&upper, b, GoTime::now());
+    db.save_bucket(&upper, b, GoTime::now()).unwrap();
     run!("changed", "changed", d);
 
     for phase in [
@@ -548,6 +547,12 @@ async fn matches_go_parser() {
         }
     }
     assert_eq!(other, 7);
+    // Время ключа база хранит с точностью до 100 нс.
+    let when = want.pointer_mut("/index/datefromlastseen:datefromlastseen");
+    assert_eq!(
+        when.map(|t| std::mem::replace(t, json!("2024-03-02T11:00:00.1234567Z"))),
+        Some(json!("2024-03-02T11:00:00.123456789Z"))
+    );
     let want = want.as_object().unwrap();
     let keys: std::collections::BTreeSet<&String> = want.keys().chain(got.keys()).collect();
     for key in keys {
@@ -610,7 +615,7 @@ async fn delays_like_go() {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(&format!("http://{addr}"));
         cfg.trackers.knaben.parse_delay = delay;
-        let db = Arc::new(Db::new(cfg.clone(), root.path()));
+        let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
         let fetcher = Fetcher::new(cfg.clone(), root.path(), Arc::new(NoFlare));
         let cron = Cron::new(cfg, db.clone(), fetcher, root.path());
         cron.ctx().record_pauses(log.clone());
@@ -650,7 +655,7 @@ async fn a_record_of_the_tracker_itself_is_left_alone() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let root = tempfile::tempdir().unwrap();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let key = ulov_filedb::name_to_hash("Same Name", "Same Name");
     let row = |id: &str, tracker: &str| {
         let url = format!("https://site.example/{id}");
@@ -667,7 +672,7 @@ async fn a_record_of_the_tracker_itself_is_left_alone() {
         row("ours", "knaben"),
         row("nobody", ""),
     ];
-    db.save_bucket(&key, old.into(), GoTime::now());
+    db.save_bucket(&key, old.into(), GoTime::now()).unwrap();
     let cron = setup(cfg, &db, root.path());
     let r = reply(&cron, Args::default()).await;
     assert_eq!(

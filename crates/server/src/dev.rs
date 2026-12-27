@@ -37,8 +37,8 @@ use ulov_cron::goregex::re;
 use ulov_cron::{bitru, gojson as cron_json, knaben};
 use ulov_filedb::gourl::Url;
 use ulov_filedb::{
-    Bucket, GoTime, Torrent, gostr, gotime, name_to_hash, names, recompute_voices, search_name,
-    torrent_key, torrent_time, update_full_details,
+    Bucket, DbError, GoTime, Torrent, gostr, gotime, name_to_hash, names, recompute_voices,
+    search_name, torrent_key, torrent_time, update_full_details,
 };
 
 use crate::admin::{bad_ip, is_local_request};
@@ -115,37 +115,30 @@ fn val(v: Value) -> String {
     gojson::canonical(&v)
 }
 
+/// База не читается или не записывается.
+pub(crate) fn failed(e: &DbError) -> Response {
+    Response::json_line(500, &json!({"error": e.to_string()}))
+}
+
 fn json_line_raw(status: u16, body: String) -> Response {
     Response::json_bytes(status, format!("{body}\n").into_bytes())
 }
 
-/// Сколько изменённых бакетов массовый обход держит в памяти.
-const REWRITE_PORTION: usize = 500;
-
 /// Обход всех бакетов под замком их ключа: `f` меняет бакет и говорит, менялся
-/// ли он; изменённый сохраняется со временем «сейчас». Затем — запись на диск.
-fn rewrite_buckets(s: &Server, mut f: impl FnMut(&str, &mut Bucket) -> bool) {
+/// ли он; изменённый сохраняется со временем «сейчас». Нечитаемые пропускаются.
+fn rewrite_buckets(
+    s: &Server,
+    mut f: impl FnMut(&str, &mut Bucket) -> bool,
+) -> Result<(), DbError> {
     for key in s.db.sorted_master_keys() {
-        let Ok((mut bucket, guard)) = s.db.open_read_or_empty_locked(&key) else {
+        let Ok((mut bucket, guard)) = s.db.open_locked(&key) else {
             continue;
         };
         if f(&key, &mut bucket) {
-            s.db.save_bucket_locked(&guard, &key, bucket, GoTime::now());
+            s.db.save_bucket_locked(&guard, &key, bucket, GoTime::now())?;
         }
-        drop(guard);
-        flush_portion(s);
     }
-    let _ = s.db.save_changes_to_file_now();
-}
-
-/// Пишет изменённые бакеты на диск порциями. Go держит их в памяти до следующей
-/// записи, а обходит он быстрее, чем пишет: на базе в 593 тысячи бакетов
-/// `updatedetails` занимал больше 16 ГБ. Замок ключа к этому моменту отпущен:
-/// запись берёт замки сама.
-fn flush_portion(s: &Server) {
-    if s.db.dirty_count() >= REWRITE_PORTION {
-        s.db.flush_dirty_buckets();
-    }
+    Ok(())
 }
 
 /// Убирает записи `null`; были ли такие.
@@ -155,39 +148,40 @@ fn drop_nulls(bucket: &mut Bucket) -> bool {
     bucket.len() != before
 }
 
-/// Перенос записей в другие бакеты: каждая уже убрана из прежнего.
+/// Перенос записей в другие бакеты: адрес, запись и новый ключ.
 type Migrations = Vec<(String, Arc<Torrent>, String)>;
 
-/// Как [`rewrite_buckets`], но `f` ещё и отдаёт записи для переноса (адрес,
-/// запись, новый ключ): они убираются из бакета, а переносятся после того, как
-/// замок отпущен.
+/// Как [`rewrite_buckets`], но `f` ещё и отдаёт записи для переноса. Он идёт после
+/// того, как замок отпущен, а из прежнего бакета запись уходит последней: прерванный
+/// перенос оставит её в обоих, но не потеряет.
 fn rewrite_with_migrations(
     s: &Server,
     mut f: impl FnMut(&str, &mut Bucket, &mut Migrations) -> bool,
-) -> usize {
+) -> Result<usize, DbError> {
     let mut migrated = 0;
     for key in s.db.sorted_master_keys() {
-        let Ok((mut bucket, guard)) = s.db.open_read_or_empty_locked(&key) else {
+        let Ok((mut bucket, guard)) = s.db.open_locked(&key) else {
             continue;
         };
         let mut moves = Migrations::new();
-        let mut changed = f(&key, &mut bucket, &mut moves);
-        for (url, _, _) in &moves {
-            bucket.remove(url);
-            changed = true;
-        }
-        if changed {
-            s.db.save_bucket_locked(&guard, &key, bucket, GoTime::now());
+        if f(&key, &mut bucket, &mut moves) {
+            s.db.save_bucket_locked(&guard, &key, bucket, GoTime::now())?;
         }
         drop(guard);
-        for (url, t, new_key) in moves {
-            let _ = s.db.migrate_torrent_to_new_key(t, &url, &new_key);
-            migrated += 1;
+        if moves.is_empty() {
+            continue;
         }
-        flush_portion(s);
+        for (url, t, new_key) in &moves {
+            s.db.migrate_torrent_to_new_key(t.clone(), url, new_key)?;
+        }
+        let (mut bucket, guard) = s.db.open_locked(&key)?;
+        for (url, _, _) in &moves {
+            bucket.remove(url);
+        }
+        s.db.save_bucket_locked(&guard, &key, bucket, GoTime::now())?;
+        migrated += moves.len();
     }
-    let _ = s.db.save_changes_to_file_now();
-    migrated
+    Ok(migrated)
 }
 
 /// Новый ключ годен для переноса.
@@ -214,14 +208,12 @@ pub(crate) fn find_duplicate_keys(s: &Server, req: &Request) -> Response {
     Response::json(200, &s.db.find_duplicate_keys(&tracker, exclude))
 }
 
-pub(crate) fn remove_null_values(s: &Server, _req: &Request) -> Response {
-    match s.db.remove_null_values() {
-        Ok((removed, affected)) => Response::json_line(
-            200,
-            &json!({"ok": true, "removed": removed, "affectedFiles": affected}),
-        ),
-        Err(e) => Response::json_line(500, &json!({"ok": false, "error": e.to_string()})),
-    }
+pub(crate) fn remove_null_values(s: &Server, _req: &Request) -> Result<Response, DbError> {
+    let (removed, affected) = s.db.remove_null_values()?;
+    Ok(Response::json_line(
+        200,
+        &json!({"ok": true, "removed": removed, "affectedFiles": affected}),
+    ))
 }
 
 /// `handleDevRestoreBucket`: без параметров — отчёт о нечитаемых бакетах и
@@ -394,9 +386,9 @@ fn go_parse_float(s: &str) -> f64 {
     s.parse().unwrap_or(0.0)
 }
 
-pub(crate) fn update_size(s: &Server, req: &Request) -> Response {
+pub(crate) fn update_size(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let mut updated = 0usize;
     rewrite_buckets(s, |_, bucket| {
@@ -412,13 +404,16 @@ pub(crate) fn update_size(s: &Server, req: &Request) -> Response {
             }
         }
         changed
-    });
-    Response::json_line(200, &json!({"ok": true, "updated": updated}))
+    })?;
+    Ok(Response::json_line(
+        200,
+        &json!({"ok": true, "updated": updated}),
+    ))
 }
 
-pub(crate) fn update_search_name(s: &Server, req: &Request) -> Response {
+pub(crate) fn update_search_name(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let mut updated = 0usize;
     rewrite_buckets(s, |_, bucket| {
@@ -446,13 +441,16 @@ pub(crate) fn update_search_name(s: &Server, req: &Request) -> Response {
             }
         }
         changed
-    });
-    Response::json_line(200, &json!({"ok": true, "updated": updated}))
+    })?;
+    Ok(Response::json_line(
+        200,
+        &json!({"ok": true, "updated": updated}),
+    ))
 }
 
-pub(crate) fn reset_check_time(s: &Server, req: &Request) -> Response {
+pub(crate) fn reset_check_time(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let day_ago = GoTime::now().unix_nanos() - 86_400 * 1_000_000_000;
     let yesterday = gotime::format_rfc3339_nano(GoTime::from_unix(
@@ -466,13 +464,13 @@ pub(crate) fn reset_check_time(s: &Server, req: &Request) -> Response {
             changed = true;
         }
         changed
-    });
-    Response::json_line(200, &json!({"ok": true}))
+    })?;
+    Ok(Response::json_line(200, &json!({"ok": true})))
 }
 
-pub(crate) fn update_details(s: &Server, req: &Request) -> Response {
+pub(crate) fn update_details(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let mut updated = 0usize;
     rewrite_buckets(s, |_, bucket| {
@@ -497,15 +495,18 @@ pub(crate) fn update_details(s: &Server, req: &Request) -> Response {
             updated += 1;
         }
         changed
-    });
-    Response::json_line(200, &json!({"ok": true, "updated": updated}))
+    })?;
+    Ok(Response::json_line(
+        200,
+        &json!({"ok": true, "updated": updated}),
+    ))
 }
 
 // ------------------------------------------------------------ имена и перенос
 
-pub(crate) fn fix_knaben_names(s: &Server, req: &Request) -> Response {
+pub(crate) fn fix_knaben_names(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let (mut processed, mut updated) = (0usize, 0usize);
     let migrated = rewrite_with_migrations(s, |key, bucket, moves| {
@@ -553,16 +554,16 @@ pub(crate) fn fix_knaben_names(s: &Server, req: &Request) -> Response {
             }
         }
         changed
-    });
-    Response::json_line(
+    })?;
+    Ok(Response::json_line(
         200,
         &json!({"ok": true, "processed": processed, "updated": updated, "migrated": migrated}),
-    )
+    ))
 }
 
-pub(crate) fn fix_bitru_names(s: &Server, req: &Request) -> Response {
+pub(crate) fn fix_bitru_names(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let (mut processed, mut updated) = (0usize, 0usize);
     let migrated = rewrite_with_migrations(s, |key, bucket, moves| {
@@ -602,16 +603,16 @@ pub(crate) fn fix_bitru_names(s: &Server, req: &Request) -> Response {
             }
         }
         changed
-    });
-    Response::json_line(
+    })?;
+    Ok(Response::json_line(
         200,
         &json!({"ok": true, "processed": processed, "updated": updated, "migrated": migrated}),
-    )
+    ))
 }
 
-pub(crate) fn fix_empty_search_fields(s: &Server, req: &Request) -> Response {
+pub(crate) fn fix_empty_search_fields(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let (mut sn_fixed, mut so_fixed) = (0usize, 0usize);
     let migrated = rewrite_with_migrations(s, |key, bucket, moves| {
@@ -644,26 +645,26 @@ pub(crate) fn fix_empty_search_fields(s: &Server, req: &Request) -> Response {
             }
         }
         changed
-    });
-    Response::json_line(
+    })?;
+    Ok(Response::json_line(
         200,
         &json!({"ok": true, "snFixed": sn_fixed, "soFixed": so_fixed, "migrated": migrated}),
-    )
+    ))
 }
 
 /// `handleDevRemoveBucket`: убирает бакет; с `migrateName` и
 /// `migrateOriginalname` — переносит его записи под новые имена.
-pub(crate) fn remove_bucket(s: &Server, req: &Request) -> Response {
+pub(crate) fn remove_bucket(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let q = req.query();
     let key = q.get("key").trim().to_owned();
     if key.is_empty() || !key.contains(':') {
-        return Response::json_line(
+        return Ok(Response::json_line(
             400,
             &json!({"error": "key required, format: name:originalname"}),
-        );
+        ));
     }
     let migrate_name = q.get("migrateName").trim().to_owned();
     let migrate_orig = q.get("migrateOriginalname").trim().to_owned();
@@ -673,12 +674,11 @@ pub(crate) fn remove_bucket(s: &Server, req: &Request) -> Response {
     } else {
         String::new()
     };
-    let (bucket, guard) = match s.db.open_read_or_empty_locked(&key) {
-        Ok(x) => x,
-        Err(e) => {
-            return Response::json_line(500, &json!({"error": ulov_filedb::go_bucket_error(&e)}));
-        }
-    };
+    if do_migrate {
+        // Куда переносить, не читается — прежний бакет остаётся как есть.
+        s.db.open_read(&new_key)?;
+    }
+    let (bucket, guard) = s.db.open_locked(&key)?;
     let (mut removed, mut moves) = (0usize, Vec::new());
     for (url, t) in bucket {
         match t {
@@ -693,25 +693,24 @@ pub(crate) fn remove_bucket(s: &Server, req: &Request) -> Response {
             _ => removed += 1,
         }
     }
-    s.db.save_bucket_locked(&guard, &key, Bucket::new(), GoTime::now());
+    s.db.save_bucket_locked(&guard, &key, Bucket::new(), GoTime::now())?;
     drop(guard);
     let migrated = moves.len();
     for (url, t) in moves {
-        let _ = s.db.migrate_torrent_to_new_key(t, &url, &new_key);
+        s.db.migrate_torrent_to_new_key(t, &url, &new_key)?;
     }
-    let _ = s.db.save_changes_to_file_now();
     let mut resp = json!({"ok": true, "key": key, "removed": removed, "migrated": migrated});
     if do_migrate {
         resp["newKey"] = json!(new_key);
     }
-    Response::json_line(200, &resp)
+    Ok(Response::json_line(200, &resp))
 }
 
 // ------------------------------------------------------------ адреса раздач
 
-pub(crate) fn migrate_aniliberty_urls(s: &Server, req: &Request) -> Response {
+pub(crate) fn migrate_aniliberty_urls(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let (mut processed, mut total_updated, mut skipped) = (0usize, 0usize, 0usize);
     let mut errors: Vec<String> = Vec::new();
@@ -745,7 +744,7 @@ pub(crate) fn migrate_aniliberty_urls(s: &Server, req: &Request) -> Response {
             }
         }
         !updates.is_empty()
-    });
+    })?;
     let mut resp = json!({
         "ok": true,
         "totalProcessed": processed,
@@ -757,20 +756,17 @@ pub(crate) fn migrate_aniliberty_urls(s: &Server, req: &Request) -> Response {
         errors.truncate(10);
         resp["errors"] = json!(errors);
     }
-    Response::json_line(200, &resp)
+    Ok(Response::json_line(200, &resp))
 }
 
-pub(crate) fn remove_duplicate_aniliberty(s: &Server, req: &Request) -> Response {
+pub(crate) fn remove_duplicate_aniliberty(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     // Хеш → (ключ бакета, адрес, updateTime).
     let mut groups: std::collections::BTreeMap<String, Vec<(String, String, GoTime)>> =
         Default::default();
-    for key in s.db.sorted_master_keys() {
-        let Ok(bucket) = s.db.open_read_or_empty(&key) else {
-            continue;
-        };
+    for (item, bucket) in s.db.buckets() {
         for (url, t) in &bucket {
             let Some(t) = t else { continue };
             if s_str(t.get("trackerName")) != "aniliberty" {
@@ -780,7 +776,7 @@ pub(crate) fn remove_duplicate_aniliberty(s: &Server, req: &Request) -> Response
                 continue;
             };
             groups.entry(c[1].to_lowercase()).or_default().push((
-                key.to_string(),
+                item.key.to_string(),
                 url.clone(),
                 torrent_time(t, "updateTime"),
             ));
@@ -794,17 +790,17 @@ pub(crate) fn remove_duplicate_aniliberty(s: &Server, req: &Request) -> Response
         // Новые первыми; при равном времени — по адресу.
         group.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
         for (key, url, _) in group.into_iter().skip(1) {
-            let Ok((mut bucket, guard)) = s.db.open_read_or_empty_locked(&key) else {
-                continue;
-            };
+            let (mut bucket, guard) = s.db.open_locked(&key)?;
             if bucket.remove(&url).is_some() {
-                s.db.save_bucket_locked(&guard, &key, bucket, GoTime::now());
+                s.db.save_bucket_locked(&guard, &key, bucket, GoTime::now())?;
                 removed += 1;
             }
         }
     }
-    let _ = s.db.save_changes_to_file_now();
-    Response::json_line(200, &json!({"ok": true, "totalRemoved": removed}))
+    Ok(Response::json_line(
+        200,
+        &json!({"ok": true, "totalRemoved": removed}),
+    ))
 }
 
 /// Записи одного трекера в бакете с одинаковым номером: остаётся самая новая
@@ -847,9 +843,9 @@ fn dedupe_by_id(
     removed
 }
 
-pub(crate) fn fix_animelayer_duplicates(s: &Server, req: &Request) -> Response {
+pub(crate) fn fix_animelayer_duplicates(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let (mut fixed, mut removed) = (0usize, 0usize);
     rewrite_buckets(s, |_, bucket| {
@@ -884,16 +880,21 @@ pub(crate) fn fix_animelayer_duplicates(s: &Server, req: &Request) -> Response {
         let n = dedupe_by_id(bucket, entries, &ANIMELAYER_ID, true);
         removed += n;
         changed || n > 0
-    });
-    Response::json_line(
+    })?;
+    Ok(Response::json_line(
         200,
         &json!({"ok": true, "urlsFixed": fixed, "duplicatesRemoved": removed}),
-    )
+    ))
 }
 
 /// Общая часть `fixkinozalurls` и `fixselezenurls`: новый адрес от `rewrite`;
 /// если он уже занят, прежняя запись удаляется как дубль.
-fn fix_urls(s: &Server, tracker: &str, id: &Regex, rewrite: impl Fn(&str) -> String) -> Response {
+fn fix_urls(
+    s: &Server,
+    tracker: &str,
+    id: &Regex,
+    rewrite: impl Fn(&str) -> String,
+) -> Result<Response, DbError> {
     let (mut fixed, mut removed) = (0usize, 0usize);
     rewrite_buckets(s, |_, bucket| {
         let mut changed = false;
@@ -924,11 +925,11 @@ fn fix_urls(s: &Server, tracker: &str, id: &Regex, rewrite: impl Fn(&str) -> Str
         let n = dedupe_by_id(bucket, entries, id, false);
         removed += n;
         changed || n > 0
-    });
-    Response::json_line(
+    })?;
+    Ok(Response::json_line(
         200,
         &json!({"ok": true, "urlsFixed": fixed, "duplicatesRemoved": removed}),
-    )
+    ))
 }
 
 fn https(url: &str) -> String {
@@ -938,16 +939,16 @@ fn https(url: &str) -> String {
     }
 }
 
-pub(crate) fn fix_kinozal_urls(s: &Server, req: &Request) -> Response {
+pub(crate) fn fix_kinozal_urls(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     fix_urls(s, "kinozal", &KINOZAL_ID, https)
 }
 
-pub(crate) fn fix_selezen_urls(s: &Server, req: &Request) -> Response {
+pub(crate) fn fix_selezen_urls(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let host = s.config().trackers.selezen.host.clone();
     let target = match Url::parse(&host) {
@@ -966,9 +967,9 @@ pub(crate) fn fix_selezen_urls(s: &Server, req: &Request) -> Response {
     })
 }
 
-pub(crate) fn migrate_viruseproject_urls(s: &Server, req: &Request) -> Response {
+pub(crate) fn migrate_viruseproject_urls(s: &Server, req: &Request) -> Result<Response, DbError> {
     if !is_local_request(req) {
-        return bad_ip();
+        return Ok(bad_ip());
     }
     let (mut migrated, mut dropped) = (0usize, 0usize);
     rewrite_buckets(s, |_, bucket| {
@@ -996,11 +997,11 @@ pub(crate) fn migrate_viruseproject_urls(s: &Server, req: &Request) -> Response 
             migrated += 1;
         }
         changed
-    });
-    Response::json_line(
+    })?;
+    Ok(Response::json_line(
         200,
         &json!({"ok": true, "migrated": migrated, "droppedAsDup": dropped}),
-    )
+    ))
 }
 
 // ------------------------------------------------------------ testfetch

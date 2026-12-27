@@ -5,7 +5,11 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use ulov_filedb::{Db, Draft, GoTime, Torrent, as_string, find_by_tracker_id, merge_torrent};
+use ulov_filedb::{
+    Db, DbError, Draft, GoTime, Torrent, as_string, find_by_tracker_id, merge_torrent,
+};
+
+use crate::{CronError, Ctx};
 
 /// Журнал парсера: строка на раздачу, `время | действие | url | title`.
 ///
@@ -166,12 +170,57 @@ fn save_torrents_impl(
             n.updated += 1;
         }
     }
+    save_drafts(db, buckets, changed).map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Пишет черновики ключей из `changed`; у каждого — своё время ключа.
+pub(crate) fn save_drafts<K: Ord + AsRef<str>>(
+    db: &Db,
+    mut drafts: BTreeMap<K, Draft>,
+    changed: BTreeMap<K, GoTime>,
+) -> Result<(), DbError> {
     for (key, when) in changed {
-        if let Some(b) = buckets.remove(&key) {
-            db.save_draft(&key, b, when);
+        if let Some(draft) = drafts.remove(&key) {
+            db.save_crawled(key.as_ref(), draft, when)?;
         }
     }
-    Ok(n)
+    Ok(())
+}
+
+impl Ctx {
+    /// Черновик бакета: парсер сохранит его, когда скачает magnet.
+    pub(crate) async fn open_draft(&self, key: &str) -> Result<Draft, CronError> {
+        let (db, key) = (self.db.clone(), key.to_owned());
+        in_background(move || db.open_draft(&key)).await
+    }
+
+    /// [`save_drafts`] в пуле блокирующих задач.
+    pub(crate) async fn save_drafts<K: Ord + AsRef<str> + Send + 'static>(
+        &self,
+        drafts: BTreeMap<K, Draft>,
+        changed: BTreeMap<K, GoTime>,
+    ) -> Result<(), CronError> {
+        let db = self.db.clone();
+        in_background(move || save_drafts(&db, drafts, changed)).await
+    }
+}
+
+/// Работа с базой вне потоков tokio; ошибка — ещё и строка в журнале.
+pub(crate) async fn in_background<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, DbError> + Send + 'static,
+) -> Result<T, CronError> {
+    let done = match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done.map_err(CronError::from),
+        Err(e) => Err(CronError::new(e.to_string())),
+    };
+    done.inspect_err(|e| tracing::error!("{e}"))
+}
+
+impl From<DbError> for CronError {
+    fn from(e: DbError) -> CronError {
+        CronError::new(e.to_string())
+    }
 }
 
 /// `KeyDb(name, originalname)`.
@@ -191,7 +240,7 @@ mod tests {
     #[test]
     fn adds_updates_and_skips() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::new(ulov_config::Config::defaults(), dir.path());
+        let db = Db::open(ulov_config::Config::defaults(), dir.path()).unwrap();
         let plog = ParserLog::new("t", &dir.path().join("log"), true);
         let row = json!({"trackerName": "t", "types": ["anime"], "url": "u1", "title": "Т 1080p",
             "magnet": "magnet:?xt=urn:btih:aa", "name": "Т", "originalname": "T", "sid": 1,
@@ -244,7 +293,7 @@ mod tests {
     #[test]
     fn rows_without_key_or_url_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::new(ulov_config::Config::defaults(), dir.path());
+        let db = Db::open(ulov_config::Config::defaults(), dir.path()).unwrap();
         let plog = ParserLog::new("t", dir.path(), false);
         let rows = vec![
             rec(json!({"name": "!!!", "url": "u"})),

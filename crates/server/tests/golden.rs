@@ -52,8 +52,7 @@ fn server(variant: &str, work: &Path) -> Arc<Server> {
     cfg.flaresolverr_go = Default::default();
     let warnings = parse_into(&text, &mut cfg);
     assert!(warnings.is_empty(), "{warnings:?}");
-    let db = Arc::new(Db::new(cfg.clone(), dir));
-    db.rebuild_indexes().unwrap();
+    let db = Arc::new(Db::open(cfg.clone(), dir).unwrap());
     let tracks = Arc::new(TracksDb::new(dir));
     tracks.load().unwrap();
     let version = VersionInfo {

@@ -914,7 +914,7 @@ mod tests {
     async fn pauses_really_wait_unless_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::defaults();
-        let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+        let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
         let fetcher = Fetcher::new(
             cfg.clone(),
             dir.path(),

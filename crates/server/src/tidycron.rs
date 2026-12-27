@@ -57,8 +57,10 @@ async fn run_once(db: &Arc<Db>, state: &Path, stop: &mut watch::Receiver<bool>) 
         let (db, state, cancel) = (db.clone(), state.to_owned(), cancel.clone());
         move || {
             let start = Instant::now();
-            let Some(done) = db.tidy(&cancel) else {
-                return;
+            let done = match db.tidy(&cancel) {
+                Ok(Some(done)) => done,
+                Ok(None) => return,
+                Err(e) => return tracing::error!("filedb: tidy: {e}"),
             };
             tracing::info!(
                 "filedb: {} names corrected, {} outdated copies removed in {:.0?}",
@@ -122,7 +124,11 @@ mod tests {
     #[test]
     fn a_stopped_pass_is_not_remembered() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Db::new(ulov_config::Config::default(), dir.path()));
+        let db = Arc::new(Db::open(ulov_config::Config::default(), dir.path()).unwrap());
+        let release = json!({"url": "https://rutor.test/1", "title": "Имя", "name": "Имя"});
+        let release = std::sync::Arc::new(release.as_object().unwrap().clone());
+        let bucket = [("https://rutor.test/1".to_owned(), Some(release))].into();
+        db.save_bucket("имя:имя", bucket, GoTime::now()).unwrap();
         let state = dir.path().join("tidy.json");
         // Один поток: проход не начнётся, пока тот занят.
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -151,7 +157,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn checked_every_hour() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Db::new(ulov_config::Config::default(), dir.path()));
+        let db = Arc::new(Db::open(ulov_config::Config::default(), dir.path()).unwrap());
         let state = dir.path().join("temp/tidy.json");
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
         let write = |at: &str| {
@@ -177,7 +183,7 @@ mod tests {
     #[tokio::test]
     async fn a_finished_pass_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Db::new(ulov_config::Config::default(), dir.path()));
+        let db = Arc::new(Db::open(ulov_config::Config::default(), dir.path()).unwrap());
         let Value::Object(t) = json!({
             "url": "https://toloka.to/t1", "trackerName": "toloka", "title": "Чаки / Chucky",
             "name": "Чаки (Сезон 1)", "originalname": "Chucky (Season 1)",
@@ -186,7 +192,8 @@ mod tests {
         };
         let mut bucket = ulov_filedb::Bucket::new();
         bucket.insert("https://toloka.to/t1".into(), Some(Arc::new(t)));
-        db.save_bucket("чакисезон1:chuckyseason1", bucket, GoTime::now());
+        db.save_bucket("чакисезон1:chuckyseason1", bucket, GoTime::now())
+            .unwrap();
 
         let state = dir.path().join("temp/tidy.json");
         let (tx, mut stop) = watch::channel(false);

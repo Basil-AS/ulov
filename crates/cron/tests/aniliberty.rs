@@ -161,13 +161,12 @@ fn mask_time(v: &str, start: GoTime) -> Value {
 
 /// Бакеты и индекс, как `anilibertyDump` генератора.
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> (Value, Value) {
-    db.save_changes_to_file_now().unwrap();
     let mut buckets = serde_json::Map::new();
     let mut index = serde_json::Map::new();
     for (key, info) in db.master_entries() {
         let when = gotime::format_rfc3339_nano(info.update_time);
         index.insert(key.clone(), mask_time(&when, start));
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -210,7 +209,7 @@ async fn total_pages_stop_the_crawl() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let root = tempfile::tempdir().unwrap();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     let live = json!({"total": 150, "per_page": 50, "current_page": 1, "total_pages": 3});
     for (m, pages, last) in [
@@ -238,7 +237,7 @@ async fn matches_go_parser() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().to_path_buf();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), &work));
+    let db = Arc::new(Db::open(cfg.clone(), &work).unwrap());
     let cron = setup(cfg.clone(), &db, &work);
     assert!(cron.has_route("aniliberty", "parse"));
     for op in ["parselatest", "parsealltask", "updatetasksparse"] {
@@ -291,7 +290,7 @@ async fn matches_go_parser() {
     let mut row = b[&url].as_deref().unwrap().clone();
     row.insert("types".into(), json!(["anime", "serial", "extra"]));
     b.insert(url, Some(row.into()));
-    db.save_bucket(&naruto, b, GoTime::now());
+    db.save_bucket(&naruto, b, GoTime::now()).unwrap();
     // У h20 updateTime в макете с пробелом: смена сидов его не трогает, и
     // время бакета читается из него.
     let minus = name_to_hash("Минус ноль", "Minus Zero");
@@ -300,7 +299,7 @@ async fn matches_go_parser() {
     let mut row = b[&url].as_deref().unwrap().clone();
     row.insert("updateTime".into(), json!("2023-06-01 12:00:00"));
     b.insert(url, Some(row.into()));
-    db.save_bucket(&minus, b, GoTime::now());
+    db.save_bucket(&minus, b, GoTime::now()).unwrap();
     // У h04 оригинала нет: его место занимает имя, и старый оригинал
     // перезаписывается.
     let russian = name_to_hash("Только русское", "Только русское");
@@ -309,7 +308,7 @@ async fn matches_go_parser() {
     let mut row = b[&url].as_deref().unwrap().clone();
     row.insert("originalname".into(), json!("Старое имя"));
     b.insert(url, Some(row.into()));
-    db.save_bucket(&russian, b, GoTime::now());
+    db.save_bucket(&russian, b, GoTime::now()).unwrap();
     run!("changed", "changed", "");
     run!("dupdata", "dupdata", "");
     for phase in [
@@ -431,7 +430,7 @@ async fn delays_like_go() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(&format!("http://{addr}"));
     cfg.trackers.aniliberty.parse_delay = 400;
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     cron.ctx().record_pauses(log.clone());
     let r = reply(&cron, "parseFrom=1&parseTo=9").await;

@@ -19,6 +19,8 @@ use ulov_fetch::{Fetcher, FlareBackend};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, GoTime, gotime};
 
+#[path = "support/copies.rs"]
+mod copies;
 #[path = "support/tls.rs"]
 mod tls;
 
@@ -389,7 +391,6 @@ async fn parse(cron: &Cron, maxpage: Option<i64>, host: &str, alias: &str) -> Va
 
 /// Бакеты в виде эталона, как `dumpBuckets` и обработка в `animelayerGolden`.
 fn dump(db: &Arc<Db>, host: &str, alias: &str, start: GoTime) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let year = format!(
         "{}-",
         jiff::Timestamp::now()
@@ -398,7 +399,7 @@ fn dump(db: &Arc<Db>, host: &str, alias: &str, start: GoTime) -> serde_json::Map
     );
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST")
@@ -443,7 +444,7 @@ async fn matches_go_parser() {
     let host = serve_site(site.clone()).await;
     let alias = serve_site(site.clone()).await;
     let (_dir, data) = tmp();
-    let db = Arc::new(Db::new(config(&host), &data));
+    let db = Arc::new(Db::open(config(&host), &data).unwrap());
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -592,7 +593,8 @@ async fn matches_go_parser() {
     let (_d6, alias_dir) = tmp();
     let mut with_alias = login_config(&host);
     with_alias.trackers.animelayer.alias = alias.clone();
-    go!("alias", &setup(with_alias, db.clone(), &alias_dir).0, 1);
+    let other = Arc::new(Db::open(with_alias.clone(), &alias_dir).unwrap());
+    go!("alias", &setup(with_alias, other.clone(), &alias_dir).0, 1);
 
     let forms = site.lock().unwrap().forms.clone();
     assert_eq!(json!(forms), want["forms"]);
@@ -605,7 +607,8 @@ async fn matches_go_parser() {
     }
     assert_eq!(Value::Object(saved), want["saved"]);
 
-    let got = dump(&db, &host, &alias, start);
+    let mut got = dump(&db, &host, &alias, start);
+    copies::merge(&mut got, dump(&other, &host, &alias, start));
     let expected = want["buckets"].as_object().unwrap();
     assert_eq!(
         got.keys().collect::<Vec<_>>(),
@@ -695,7 +698,7 @@ async fn the_delay_and_a_lost_magnet() {
     let (_dir, data) = tmp();
     let mut cfg = config(&host);
     cfg.trackers.animelayer.cookie = "layer_hash=cfg".into();
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let (cron, _) = setup(cfg.clone(), db.clone(), &data);
     assert_eq!(parse(&cron, Some(2), &host, &host).await["code"], 200);
     site.lock().unwrap().take();
@@ -714,7 +717,7 @@ async fn the_delay_and_a_lost_magnet() {
     let magnet = Arc::make_mut(row)
         .insert("magnet".into(), json!(""))
         .unwrap();
-    db.save_bucket(&key, bucket, GoTime::now());
+    db.save_bucket(&key, bucket, GoTime::now()).unwrap();
 
     cfg.trackers.animelayer.parse_delay = 700;
     let (slow, _) = setup(cfg, db.clone(), &data);

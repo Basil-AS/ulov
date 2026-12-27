@@ -196,9 +196,7 @@ impl Parser {
                     continue;
                 }
                 if !buckets.contains_key(&key) {
-                    let b = db
-                        .open_draft(&key)
-                        .map_err(|e| CronError::new(e.to_string()))?;
+                    let b = db.open_draft(&key)?;
                     buckets.insert(key.clone(), b);
                 }
                 let url = as_string(incoming.get("url")).into_owned();
@@ -229,11 +227,7 @@ impl Parser {
                     n.updated += 1;
                 }
             }
-            for (key, when) in changed {
-                if let Some(b) = buckets.remove(&key) {
-                    db.save_draft(&key, b, when);
-                }
-            }
+            crate::save::save_drafts(&db, buckets, changed)?;
             Ok(n)
         })
         .await

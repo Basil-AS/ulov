@@ -4,7 +4,6 @@
 //! больше: он проверяет адрес при каждом появлении) и прогон после остановки.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::http::{StatusCode, header};
@@ -58,17 +57,6 @@ async fn tracker_site(seen: Arc<Mutex<BTreeSet<String>>>) -> String {
     addr.to_string()
 }
 
-fn bucket_files(dir: &Path, out: &mut BTreeSet<std::path::PathBuf>) {
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            bucket_files(&p, out);
-        } else {
-            out.insert(p);
-        }
-    }
-}
-
 /// `{HP}` в строке, в первом элементе массива и в поле `a` карты.
 fn with_host(v: &Value, hp: &str) -> Value {
     match v {
@@ -99,8 +87,8 @@ async fn trackers_txt_like_go() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("Data");
     let (cfg, _) = ulov_config::parse("");
-    let db = Arc::new(Db::new(cfg, &data));
-    let mut broken = Vec::new();
+    let db = Arc::new(Db::open(cfg, &data).unwrap());
+    let mut broken = 0;
     for b in &g.buckets {
         let rows: Bucket = b
             .rows
@@ -113,20 +101,22 @@ async fn trackers_txt_like_go() {
                 (url.clone(), Some(t.into()))
             })
             .collect();
-        let mut before = BTreeSet::new();
-        bucket_files(&data.join("fdb"), &mut before);
-        db.save_bucket(&name_to_hash(&b.name, &b.orig), rows, GoTime::now());
-        db.save_changes_to_file_now().unwrap();
+        let key = name_to_hash(&b.name, &b.orig);
+        db.save_bucket(&key, rows, GoTime::now()).unwrap();
         if b.broken {
-            let mut after = BTreeSet::new();
-            bucket_files(&data.join("fdb"), &mut after);
-            broken.extend(after.difference(&before).cloned());
+            // Тело записи — не BLOB: бакет не читается.
+            let base = rusqlite::Connection::open(data.join(ulov_filedb::DB_FILE)).unwrap();
+            base.execute(
+                "UPDATE releases SET body='broken'
+                 WHERE id >> 20 = (SELECT id FROM names WHERE key=?1)",
+                [&key],
+            )
+            .unwrap();
+            assert!(db.open_read(&key).is_err());
+            broken += 1;
         }
     }
-    assert!(!broken.is_empty());
-    for f in &broken {
-        std::fs::write(f, "not gzip").unwrap();
-    }
+    assert!(broken > 0);
 
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
     let err = ulov_server::trackerscron::run_once(&db, &data, &stop)
@@ -154,7 +144,7 @@ async fn an_empty_database_writes_an_empty_list() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("Data");
     let (cfg, _) = ulov_config::parse("");
-    let db = Arc::new(Db::new(cfg, &data));
+    let db = Arc::new(Db::open(cfg, &data).unwrap());
     let (_stop_tx, stop) = tokio::sync::watch::channel(false);
     ulov_server::trackerscron::run_once(&db, &data, &stop)
         .await
@@ -165,6 +155,31 @@ async fn an_empty_database_writes_an_empty_list() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(data.join("trackers.txt")).unwrap(), b"");
+}
+
+/// Список собирается, пока в живом конфиге `trackerslist: true`.
+#[tokio::test(start_paused = true)]
+async fn the_setting_is_read_every_hour() {
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let config = |list: &str| ulov_config::parse(&format!("trackerslist: {list}\n")).0;
+    let db = Arc::new(Db::open(config("true"), dir.path()).unwrap());
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let data = dir.path().to_owned();
+    let cron = ulov_server::trackerscron::run_trackers_cron(db.clone(), data, stop);
+    let cron = tokio::spawn(cron);
+    let list = dir.path().join("trackers.txt");
+    tokio::time::sleep(HOUR / 100).await;
+    assert!(list.exists());
+    db.set_config(config("false"));
+    std::fs::remove_file(&list).unwrap();
+    tokio::time::sleep(HOUR * 3).await;
+    assert!(!list.exists());
+    db.set_config(config("true"));
+    tokio::time::sleep(HOUR).await;
+    assert!(list.exists());
+    stop_tx.send(true).unwrap();
+    cron.await.unwrap();
 }
 
 /// Каждый адрес проверяется один раз за прогон, удачный и неудачный (у Go —
@@ -200,7 +215,7 @@ async fn each_address_is_checked_once() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("Data");
     let (cfg, _) = ulov_config::parse("");
-    let db = Arc::new(Db::new(cfg, &data));
+    let db = Arc::new(Db::open(cfg, &data).unwrap());
     for (i, name) in ["Один", "Два"].iter().enumerate() {
         let magnet = format!(
             "magnet:?xt=urn:btih:{i}&tr=http%3A%2F%2F{hp}%2Fok&tr=http%3A%2F%2F{hp}%2Frefused"
@@ -211,7 +226,8 @@ async fn each_address_is_checked_once() {
         let rows: Bucket = [(format!("http://x.test/{i}"), Some(t.into()))]
             .into_iter()
             .collect();
-        db.save_bucket(&name_to_hash(name, "x"), rows, GoTime::now());
+        db.save_bucket(&name_to_hash(name, "x"), rows, GoTime::now())
+            .unwrap();
     }
     let (_stop_tx, stop) = tokio::sync::watch::channel(false);
     ulov_server::trackerscron::run_once(&db, &data, &stop)

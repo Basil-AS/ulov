@@ -1,6 +1,6 @@
 //! Сверка с эталонами, которые построил настоящий код jacred-go
-//! (tools/fdb-golden): функции ключей и времени, чтение каталога Data при
-//! разных вариантах masterDb.bz и побайтовая запись.
+//! (tools/fdb-golden): функции ключей и времени и чтение старой базы при разных
+//! вариантах masterDb.bz.
 
 mod support;
 
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use ulov_filedb::{Bucket, Db, Torrent, TorrentInfo, gotime};
+use ulov_filedb::{Torrent, gotime};
 
 fn golden() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
@@ -72,19 +72,6 @@ fn functions_match_go() {
             r[0]
         );
     }
-    for r in rows(&f, "masterTime") {
-        let input = r[0].as_str().unwrap();
-        let parsed: Result<TorrentInfo, _> =
-            serde_json::from_str(&format!(r#"{{"updateTime":{input}}}"#));
-        assert_eq!(parsed.is_ok(), r[1], "time.Time.UnmarshalJSON({input})");
-        if let Ok(info) = parsed {
-            assert_eq!(
-                gotime::format_rfc3339_nano(info.update_time),
-                r[2],
-                "UnmarshalJSON({input})"
-            );
-        }
-    }
     for r in rows(&f, "syncFileTime") {
         assert_eq!(
             gotime::sync_file_time(r[0].as_i64().unwrap()),
@@ -120,30 +107,22 @@ fn functions_match_go() {
 }
 
 /// Go держит числа как float64, Rust — точно; сравниваем по значению float64.
-/// Верхний `null` вместо бакета Go отдаёт как nil-карту, Rust — как пустой бакет.
 fn normalize(v: &mut Value) {
     match v {
         Value::Number(n) => *v = json!(n.as_f64().unwrap()),
         Value::Array(a) => a.iter_mut().for_each(normalize),
-        Value::Object(m) => {
-            if let Some(b @ Value::Null) = m.get_mut("bucket") {
-                *b = json!({});
-            }
-            m.values_mut().for_each(normalize);
-        }
+        Value::Object(m) => m.values_mut().for_each(normalize),
         _ => {}
     }
 }
 
-/// Осознанные отличия от Go: (вариант masterDb, ключ, что у Go, что у Rust).
-const DEVIATIONS: &[(&str, &str, &str, &str)] = &[
-    // Испорченный поток deflate: Go не считает это порчей и не убирает бакет в карантин.
-    ("crafted", "badflate:badflate", "other", "corrupt"),
-    ("plain", "badflate:badflate", "other", "corrupt"),
-];
-
+/// Перенесённая база — то же, что Go прочитал из файлов. Ключей без раздач (файла
+/// нет, он испорчен или пуст) в ней нет, а время одно: `fileTime`, если он есть.
+/// Бакеты, которых нет в индексе, Go не видит, а здесь они находятся — те же, что Go
+/// находит без индекса; время у них нынешнее.
 #[test]
-fn reads_data_dir_like_go() {
+fn the_old_base_moves_as_go_reads_it() {
+    let without_index = load("absent.dump.json");
     for variant in ["gosaved", "crafted", "plain", "badtime", "empty", "absent"] {
         let tmp = tempfile::tempdir().unwrap();
         support::copy_dir(&golden().join("fdb"), &tmp.path().join("fdb")).unwrap();
@@ -151,71 +130,62 @@ fn reads_data_dir_like_go() {
         if master.exists() {
             std::fs::copy(&master, tmp.path().join("masterDb.bz")).unwrap();
         }
-        let mut want = load(&format!("{variant}.dump.json"));
-        for (v, key, go, rust) in DEVIATIONS {
-            if *v == variant {
-                assert_eq!(
-                    want["buckets"][key]["error"], *go,
-                    "{variant}: эталон Go изменился для {key}"
+        let mut go = load(&format!("{variant}.dump.json"));
+        let mut want = serde_json::Map::new();
+        let mut left = 0;
+        for (key, read) in go["buckets"].as_object().unwrap() {
+            if read["bucket"].as_object().is_none_or(|b| b.is_empty()) {
+                left += 1;
+                continue;
+            }
+            let info = &go["master"][key];
+            let time = match info["fileTime"].as_i64().unwrap() {
+                0 => info["updateTime"].clone(),
+                ft => json!(gotime::format_rfc3339_nano(gotime::from_file_time_utc(ft))),
+            };
+            let entry =
+                json!({"updateTime": time, "fileTime": info["fileTime"], "bucket": read["bucket"]});
+            want.insert(key.clone(), entry);
+        }
+        let mut ordered: Vec<_> = want
+            .iter()
+            .map(|(key, e)| (e["fileTime"].as_i64().unwrap(), key.clone()))
+            .collect();
+        ordered.sort();
+        let ordered: Vec<String> = ordered.into_iter().map(|(_, key)| key).collect();
+        assert!(want.len() >= 4 && (variant == "gosaved") == (left == 0));
+
+        let mut got = support::dump(tmp.path());
+        for (key, entry) in got["keys"].as_object_mut().unwrap() {
+            if !want.contains_key(key) {
+                assert_eq!(variant, "gosaved", "{key}");
+                entry["updateTime"] = "found".into();
+                let bucket = &without_index["buckets"][key]["bucket"];
+                want.insert(
+                    key.clone(),
+                    json!({"updateTime": "found", "fileTime": entry["fileTime"], "bucket": bucket}),
                 );
-                want["buckets"][key]["error"] = json!(rust);
             }
         }
-        let mut got = support::dump(tmp.path());
+        let got_ordered = &got["ordered"].as_array().unwrap()[..ordered.len()];
+        assert_eq!(json!(got_ordered), json!(ordered), "{variant}");
+        if variant == "gosaved" {
+            assert_eq!(want.len(), 12);
+            go["lastUpdate"] = got["lastUpdate"].clone();
+        }
+        assert_eq!(got["lastUpdate"], go["lastUpdate"].take(), "{variant}");
+        let mut want = Value::Object(want);
         normalize(&mut want);
-        normalize(&mut got);
-        for field in ["master", "fast", "ordered", "lastUpdate"] {
-            assert_eq!(got[field], want[field], "{variant}: {field}");
+        normalize(&mut got["keys"]);
+        for (key, w) in want.as_object().unwrap() {
+            assert_eq!(&got["keys"][key], w, "{variant}: {key}");
         }
-        let (got_b, want_b) = (
-            got["buckets"].as_object().unwrap(),
-            want["buckets"].as_object().unwrap(),
-        );
-        assert_eq!(got_b.len(), want_b.len(), "{variant}: число бакетов");
-        for (key, w) in want_b {
-            assert_eq!(&got_b[key], w, "{variant}: бакет {key}");
-        }
+        assert_eq!(got["keys"], want, "{variant}");
+        // Старые файлы на месте, а второй раз переноса нет.
+        std::fs::remove_dir_all(tmp.path().join("fdb")).unwrap();
+        let again = support::dump(tmp.path());
+        assert_eq!(again["ordered"], got["ordered"], "{variant}");
     }
-}
-
-/// То, что Rust пишет, совпадает с тем, что пишет Go, байт в байт после
-/// распаковки: и бакеты, и индекс.
-#[test]
-fn writes_the_same_json_as_go() {
-    let tmp = tempfile::tempdir().unwrap();
-    support::copy_dir(&golden().join("fdb"), &tmp.path().join("fdb")).unwrap();
-    std::fs::copy(
-        golden().join("masters/gosaved.bz"),
-        tmp.path().join("masterDb.bz"),
-    )
-    .unwrap();
-    let db = Db::new(ulov_config::Config::defaults(), tmp.path());
-    db.rebuild_indexes().unwrap();
-
-    let entries = db.unordered_master_entries();
-    assert_eq!(entries.len(), 4);
-    let mut originals = Vec::new();
-    for e in &entries {
-        let path = db.path_db(&e.key);
-        originals.push((path.clone(), support::gunzip(&path)));
-        let bucket: Bucket = db.open_read(&e.key).unwrap();
-        db.save_bucket(&e.key, bucket, e.value.update_time);
-    }
-    db.save_changes_to_file_now().unwrap();
-    for (path, original) in originals {
-        let rewritten = support::gunzip(&path);
-        assert_eq!(
-            String::from_utf8_lossy(&rewritten),
-            String::from_utf8_lossy(&original),
-            "{}",
-            path.display()
-        );
-    }
-    assert_eq!(
-        String::from_utf8_lossy(&support::gunzip(&tmp.path().join("masterDb.bz"))),
-        String::from_utf8_lossy(&support::gunzip(&golden().join("masters/gosaved.bz"))),
-        "masterDb.bz"
-    );
 }
 
 // ------------------------------------------------- UpdateFullDetails и MergeTorrent

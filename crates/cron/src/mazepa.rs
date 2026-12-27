@@ -458,7 +458,7 @@ impl Parser {
         let db = self.ctx.db.clone();
         let url = topic_url.to_string();
         tokio::task::spawn_blocking(move || {
-            let bucket = db.open_read_or_empty(&key).ok()?;
+            let bucket = db.open_read(&key).ok()?;
             let rec = bucket.get(&url)?.as_ref()?;
             rec.get("magnet")?.as_str().map(normalize_magnet)
         })

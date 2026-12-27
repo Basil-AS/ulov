@@ -62,7 +62,7 @@ fn ctx_in(dir: &tempfile::TempDir, host: &str, user: &str) -> Arc<Ctx> {
         .to_string(),
     )
     .unwrap();
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), Arc::new(NoFlare));
     let ctx = Arc::new(Ctx::new(cfg, db, fetcher, dir.path()));
     ctx.skip_fixed_pauses();

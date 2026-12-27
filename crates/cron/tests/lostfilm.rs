@@ -20,6 +20,10 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/broken.rs"]
+mod broken;
+#[path = "support/copies.rs"]
+mod copies;
 #[path = "support/names.rs"]
 mod names;
 #[path = "support/pauses.rs"]
@@ -163,6 +167,15 @@ async fn handle(State(site): State<Shared>, uri: Uri, headers: HeaderMap) -> Res
             return html(
                 StatusCode::OK,
                 "<html><head><title>Техработы</title></head><body>maintenance</body></html>",
+            );
+        }
+        if phase == "nameless" {
+            let body = fixture("changed_episode.html", &host).unwrap();
+            return html(
+                StatusCode::OK,
+                String::from_utf8(body)
+                    .unwrap()
+                    .replace("hor-breaker", "other-block"),
             );
         }
         let name = match phase {
@@ -326,13 +339,12 @@ fn mask_time(value: &str, start: GoTime) -> Value {
 }
 
 fn dump(db: &Arc<Db>, start: GoTime) -> (Value, Value) {
-    db.save_changes_to_file_now().unwrap();
     let mut buckets = serde_json::Map::new();
     let mut index = serde_json::Map::new();
     for (key, info) in db.master_entries() {
         let when = gotime::format_rfc3339_nano(info.update_time);
         index.insert(key.clone(), mask_time(&when, start));
-        let bucket = db.open_read_no_cache(&key).unwrap();
+        let bucket = db.open_read(&key).unwrap();
         let mut rows: serde_json::Map<String, Value> =
             serde_json::from_value(serde_json::to_value(&bucket).unwrap()).unwrap();
         for row in rows.values_mut() {
@@ -370,16 +382,11 @@ fn mask_today(text: &str) -> String {
         .into_owned()
 }
 
-/// Ошибки файловой системы и отказа соединения содержат разные системные
-/// формулировки в Go и Rust; контракт здесь — маршрут, HTTP-код и статус.
-fn normalize_errors(value: &mut Value, work: &Path) {
-    if let Some(error) = value["broken"]["error"].as_str() {
-        let error = error.replace(&work.display().to_string(), "WORK");
-        let path = error
-            .split([' ', ':'])
-            .find(|word| word.starts_with("WORK/fdb/"))
-            .unwrap_or_default();
-        value["broken"]["error"] = json!(path);
+/// Текст ошибки чтения бакета — от базы, а отказа соединения — от HTTP-клиента:
+/// они не сравниваются.
+fn normalize_errors(value: &mut Value) {
+    if value["broken"].get("error").is_some() {
+        value["broken"]["error"] = json!("<unreadable bucket>");
     }
     if value["down"].get("error").is_some() {
         value["down"]["error"] = json!("<connection refused>");
@@ -481,7 +488,7 @@ async fn matches_go_parser() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().to_path_buf();
     let cfg = config(&host, "lf_session=live");
-    let db = Arc::new(Db::new(cfg.clone(), &work));
+    let db = Arc::new(Db::open(cfg.clone(), &work).unwrap());
     let start = GoTime::now();
 
     let mut got = serde_json::Map::new();
@@ -565,18 +572,18 @@ async fn matches_go_parser() {
         row.insert("updateTime".into(), json!(update));
         row.insert("sid".into(), json!(0));
         bucket.insert(url, Some(row.into()));
-        db.save_bucket(&key, bucket, GoTime::now());
+        db.save_bucket(&key, bucket, GoTime::now()).unwrap();
     }
     run!("pages", cron, "parsepages", "pageFrom=0&pageTo=2");
     // pageTo больше числа страниц — до последней.
     run!("pages_past", cron, "parsepages", "pageFrom=3&pageTo=9");
 
     site.lock().unwrap().phase = "changed";
+    let old = copies::keep(&db, "альфаомега:alphashow");
     run!("changed", cron, "parse", "");
+    old.put_back(&db);
 
-    // Ключ до этого не открывался: каталог на месте bz-файла делает бакет
-    // нечитаемым одинаково для настоящего Go-парсера и Rust-порта.
-    std::fs::create_dir_all(db.path_db(&name_to_hash("Сломанный", "Broken"))).unwrap();
+    broken::add(&db, &name_to_hash("Сломанный", "Broken"));
     site.lock().unwrap().phase = "broken";
     run!("broken", cron, "parse", "");
     site.lock().unwrap().phase = "normal";
@@ -678,6 +685,7 @@ async fn matches_go_parser() {
     lines.sort();
     got.insert("requests".into(), Value::Object(requests));
     got.insert("log".into(), json!(lines));
+    broken::remove(&db);
     let (buckets, index) = dump(&db, start);
     got.insert("buckets".into(), buckets);
     got.insert("index".into(), index);
@@ -712,8 +720,8 @@ async fn matches_go_parser() {
             .all(|request| request["referer"] == "")
     );
 
-    normalize_errors(&mut got, &work);
-    normalize_errors(&mut want, Path::new("WORK"));
+    normalize_errors(&mut got);
+    normalize_errors(&mut want);
     sort_requests(&mut got);
     sort_requests(&mut want);
     compare(&want, &got);
@@ -734,7 +742,7 @@ async fn delays_like_go() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(&host, "lf_session=live");
     cfg.trackers.lostfilm.parse_delay = 400;
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
 
     let log = site.lock().unwrap().pauses.clone();
@@ -767,6 +775,39 @@ async fn delays_like_go() {
     }
 }
 
+/// На странице нет блока с русским именем — серия остаётся под тем, что уже есть в
+/// базе. Go записал бы её заново, под английским.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_episode_keeps_its_russian_name() {
+    let site: Shared = Arc::new(Mutex::new(Site {
+        host: String::new(),
+        phase: "changed",
+        requests: Vec::new(),
+        held: None,
+        pauses: Arc::default(),
+    }));
+    let host = serve_site(site.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&host, "lf_session=live");
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
+    let cron = setup(cfg, &db, root.path());
+    let keys = || {
+        let keys = db.sorted_master_keys();
+        keys.iter().map(|k| k.to_string()).collect::<Vec<_>>()
+    };
+    let r = reply(&cron, "parse", "").await;
+    assert_eq!(r["added"], 2, "{r}");
+    let named = keys();
+    assert_eq!(
+        named,
+        ["альфапереименованаомега:alphashow", "гаммашоу:gammashow"]
+    );
+    site.lock().unwrap().phase = "nameless";
+    let r = reply(&cron, "parse", "").await;
+    assert_eq!((&r["added"], &r["failed"]), (&json!(0), &json!(0)), "{r}");
+    assert_eq!(keys(), named);
+}
+
 /// Полные сезоны в нынешней разметке сайта — расширение: Go-шный
 /// `ParseSeasonPacks` на такой странице отвечает «no relased» (живой прогон
 /// 2026-12-22), поэтому эталона нет, и итог сверяется здесь.
@@ -782,7 +823,7 @@ async fn season_packs_on_the_current_markup() {
     let host = serve_site(site.clone()).await;
     let root = tempfile::tempdir().unwrap();
     let cfg = config(&host, "lf_session=live");
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     let uris = || -> Vec<String> {
         std::mem::take(&mut site.lock().unwrap().requests)

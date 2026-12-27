@@ -32,18 +32,6 @@ pub struct ProxySettings {
     pub list: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Evercache {
-    pub enable: bool,
-    #[serde(rename = "validHour")]
-    pub valid_hour: i64,
-    #[serde(rename = "maxOpenWriteTask")]
-    pub max_open_write_task: i64,
-    #[serde(rename = "dropCacheTake")]
-    pub drop_cache_take: i64,
-}
-
 /// Только Torznab XML (Sonarr, Radarr, Prowlarr). Jackett JSON от этого не зависит.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -249,8 +237,6 @@ pub struct Config {
     pub log_fdb_max_size_mb: i64,
     #[serde(rename = "logFdbMaxFiles")]
     pub log_fdb_max_files: i64,
-    #[serde(rename = "fdbPathLevels")]
-    pub fdb_path_levels: i64,
     #[serde(rename = "openstats")]
     pub open_stats: bool,
     #[serde(rename = "opensync")]
@@ -275,9 +261,12 @@ pub struct Config {
     pub sync_sport: bool,
     #[serde(rename = "syncspidr")]
     pub sync_spidr: bool,
+    /// Сколько имён читать за один поиск; 0 — все подходящие.
     #[serde(rename = "maxreadfile")]
     pub max_read_file: i64,
-    pub evercache: Evercache,
+    /// Раз в час собирать список живых трекеров `Data/trackers.txt`.
+    #[serde(rename = "trackerslist")]
+    pub trackers_list: bool,
     pub torznab: TorznabSettings,
     #[serde(rename = "timeStatsUpdate")]
     pub time_stats_update: i64,
@@ -313,7 +302,6 @@ impl Config {
             scheduler_file: "crontab".into(),
             merge_duplicates: true,
             merge_num_duplicates: true,
-            fdb_path_levels: 2,
             open_stats: true,
             open_sync: true,
             open_sync_v1: false,
@@ -321,12 +309,7 @@ impl Config {
             sync_sport: true,
             sync_spidr: true,
             max_read_file: 200,
-            evercache: Evercache {
-                enable: true,
-                valid_hour: 1,
-                max_open_write_task: 500,
-                drop_cache_take: 100,
-            },
+            trackers_list: false,
             torznab: TorznabSettings {
                 enable: true,
                 enrich_titles: true,

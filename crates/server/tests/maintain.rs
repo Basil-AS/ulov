@@ -1,149 +1,329 @@
-//! Сверка `ulov maintain` с jacred-go: `tests/golden/maintain.json` построен
-//! `tools/server-golden` (`maintaingen`) настоящим бинарником на копии сида
-//! `/dev/*`. Шаги идут по порядку в тех же каталогах; у каждого сверяются код
-//! выхода, stdout, stderr и файлы `fdb/` и `backup/`.
+//! `ulov maintain`: разбор флагов — как у jacred-go (пакет `flag`), проверка и
+//! восстановление базы — свои: у Go база другая.
 
-use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use rusqlite::Connection;
+use serde_json::json;
+use ulov_filedb::{DB_FILE, Db, GoTime};
 
-#[derive(Deserialize)]
-struct Step {
-    name: String,
-    dir: String,
-    args: Vec<String>,
-    #[serde(default)]
-    init: String,
-    code: i32,
-    stdout: String,
-    stderr: String,
-    files: BTreeMap<String, String>,
+const USAGE: &str = "ulov maintain — offline check";
+
+fn maintain(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = ulov_server::maintain::run(&args, dir, &mut out, &mut err).unwrap();
+    let text = |b| String::from_utf8(b).unwrap();
+    (code, text(out), text(err))
 }
 
-fn date(n: i64) -> String {
+fn date(ago: i64) -> String {
     let today = jiff::Timestamp::now()
         .to_zoned_datetime(jiff::tz::TimeZone::system())
         .date();
-    let d = today.checked_sub(jiff::Span::new().days(n)).unwrap();
+    let d = today.checked_sub(jiff::Span::new().days(ago)).unwrap();
     format!("{:02}-{:02}-{:04}", d.day(), d.month(), d.year())
 }
 
-fn tokens(s: &str) -> String {
-    (0..=9).fold(s.into(), |s: String, n| {
-        s.replace(&format!("DAY{n}"), &date(n))
-    })
+fn put(db: &Db, key: &str, urls: &[&str]) {
+    let rows = urls.iter().map(|url| {
+        let record = json!({"url": url, "title": key, "name": key, "trackerName": "rutor"});
+        let record = Arc::new(record.as_object().unwrap().clone());
+        ((*url).to_owned(), Some(record))
+    });
+    db.save_bucket(key, rows.collect(), GoTime::now()).unwrap();
 }
 
-fn untokens(s: &str) -> String {
-    (0..=9).fold(s.into(), |s: String, n| {
-        s.replace(&date(n), &format!("DAY{n}"))
-    })
+fn sql(file: &Path, sql: &str) {
+    Connection::open(file).unwrap().execute(sql, []).unwrap();
 }
 
-fn copy_seed(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for e in std::fs::read_dir(src).unwrap() {
-        let e = e.unwrap();
-        let to = dst.join(tokens(e.file_name().to_str().unwrap()));
-        if e.file_type().unwrap().is_dir() {
-            copy_seed(&e.path(), &to);
-        } else {
-            std::fs::copy(e.path(), to).unwrap();
-        }
+/// База из ключей `a:a`, `b:b` и `c:c` и её копии за вчера и позавчера.
+/// Вчера у `a:a` две раздачи, позавчера и сейчас — одна; `c:c` в копиях нет.
+struct Stand {
+    dir: tempfile::TempDir,
+}
+
+impl Stand {
+    fn new() -> Stand {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Stand { dir };
+        let db = s.open();
+        put(&db, "a:a", &["u1"]);
+        put(&db, "b:b", &["u2"]);
+        db.daily_copy().unwrap();
+        std::fs::rename(s.copy(0), s.copy(2)).unwrap();
+        put(&db, "a:a", &["u1", "u3"]);
+        db.daily_copy().unwrap();
+        std::fs::rename(s.copy(0), s.copy(1)).unwrap();
+        put(&db, "a:a", &["u1"]);
+        put(&db, "c:c", &["u4"]);
+        s
     }
-}
 
-/// Файлы под `dir` (путь от `root`, даты — метки) и начало их SHA-256.
-fn files(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries {
-        let p = e.unwrap().path();
-        if p.is_dir() {
-            files(root, &p, out);
-        } else {
-            let sum = Sha256::digest(std::fs::read(&p).unwrap());
-            let sum = sum[..8].iter().map(|b| format!("{b:02x}")).collect();
-            let name = p.strip_prefix(root).unwrap().to_str().unwrap();
-            out.insert(untokens(name), sum);
-        }
+    fn open(&self) -> Db {
+        Db::open(ulov_config::Config::defaults(), self.data()).unwrap()
+    }
+
+    fn data(&self) -> std::path::PathBuf {
+        self.dir.path().join("Data")
+    }
+
+    fn file(&self) -> std::path::PathBuf {
+        self.data().join(DB_FILE)
+    }
+
+    fn copy(&self, ago: i64) -> std::path::PathBuf {
+        self.data().join(format!("backup/ulov-{}.db", date(ago)))
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, String) {
+        let (code, out, err) = maintain(self.dir.path(), args);
+        assert_eq!(err, "");
+        (code, out)
+    }
+
+    fn urls(&self, key: &str) -> Vec<String> {
+        self.open().open_read(key).unwrap().into_keys().collect()
+    }
+
+    /// Записи с этими адресами не читаются.
+    fn damage(&self, file: &Path, urls: &str) {
+        let update = format!("UPDATE releases SET body=x'00' WHERE url IN ({urls})");
+        sql(file, &update);
     }
 }
 
 #[test]
-fn maintains_like_go() {
-    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
-    let steps: Vec<Step> =
-        serde_json::from_slice(&std::fs::read(golden.join("maintain.json")).unwrap()).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    for dir in ["nodata", "nofdb/Data", "clean/Data/fdb", "flat/Data/fdb"] {
-        std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+fn flags_like_go() {
+    let s = Stand::new();
+    let ok = "scanning buckets…\nclean: no unreadable buckets\n";
+    for args in [
+        &[][..],
+        &["-mode", "REPORT"],
+        &["--mode=report"],
+        &["--mode=restore"],
+        // Повтор флага — последний; слова после первого не флага не читаются.
+        &["--mode=nope", "--mode", "report"],
+        &["report", "--mode=nope"],
+        &["--", "--mode=nope"],
+        &["-", "--mode=nope"],
+        &["--key", "", "--date="],
+    ] {
+        assert_eq!(s.run(args), (0, ok.into()), "{args:?}");
     }
-    let keys: BTreeMap<String, String> =
-        serde_json::from_slice(&std::fs::read(golden.join("dev/keys.json")).unwrap()).unwrap();
-    for dir in ["seed", "one", "good"] {
-        let data = tmp.path().join(dir).join("Data");
-        copy_seed(&golden.join("dev/seed"), &data);
-        // Бакет, на месте которого каталог: пустых каталогов git не хранит.
-        let db = ulov_filedb::Db::new(Default::default(), data);
-        std::fs::create_dir_all(db.path_db(&keys["dir"])).unwrap();
+    for (args, message) in [
+        (&["--mode=nope"][..], "maintain: unknown mode \"nope\"\n\n"),
+        (&["--mode="], "maintain: unknown mode \"\"\n\n"),
+        (&["--mode"], "flag needs an argument: -mode\n"),
+        (&["--all"], "flag provided but not defined: -all\n"),
+        (&["-dry=true"], "flag provided but not defined: -dry\n"),
+        (&["---mode"], "bad flag syntax: ---mode\n"),
+        (&["--=x"], "bad flag syntax: --=x\n"),
+        (&["-h"], ""),
+        (&["--help"], ""),
+    ] {
+        let (code, out, err) = maintain(s.dir.path(), args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+        let usage = err.strip_prefix(message);
+        assert!(
+            usage.is_some_and(|u| u.starts_with(USAGE)),
+            "{args:?}: {err}"
+        );
     }
-    // Каталоги `one` и `good` — сид без части файлов: список — из эталона.
-    for dir in ["one", "good"] {
-        let step = steps.iter().find(|s| s.dir == dir).unwrap();
-        let root = tmp.path().join(dir);
-        let mut have = BTreeMap::new();
-        files(&root, &root.join("Data/fdb"), &mut have);
-        files(&root, &root.join("Data/backup"), &mut have);
-        for name in have.keys().filter(|n| !step.files.contains_key(*n)) {
-            std::fs::remove_file(root.join(tokens(name))).unwrap();
-        }
-        // День снимков без файлов — тоже испорченная копия.
-        for day in std::fs::read_dir(root.join("Data/backup")).unwrap() {
-            let (day, mut left) = (day.unwrap().path(), BTreeMap::new());
-            files(&root, &day, &mut left);
-            if left.is_empty() {
-                std::fs::remove_dir_all(day).unwrap();
-            }
-        }
-        let db = ulov_filedb::Db::new(Default::default(), root.join("Data"));
-        std::fs::remove_dir(db.path_db(&keys["dir"])).unwrap();
-    }
+}
 
-    for s in &steps {
-        let dir = tmp.path().join(&s.dir);
-        let init = dir.join("init.yaml");
-        let _ = std::fs::remove_file(&init).or_else(|_| std::fs::remove_dir(&init));
-        match s.init.as_str() {
-            "" => {}
-            "DIR" => std::fs::create_dir(&init).unwrap(),
-            text => std::fs::write(&init, text).unwrap(),
-        }
-        let mut before = BTreeMap::new();
-        files(&dir, &dir, &mut before);
-        let args: Vec<String> = s.args.iter().map(|a| tokens(a)).collect();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = ulov_server::maintain::run(&args, &dir, &mut out, &mut err).unwrap();
-        let text = |b: Vec<u8>| {
-            let s = untokens(&String::from_utf8(b).unwrap());
-            s.replace(&format!("{}/", dir.display()), "")
-        };
-        let named = |go: &str| go.replace("jacred maintain", "ulov maintain");
-        assert_eq!(text(out), named(&s.stdout), "{}", s.name);
-        // Go называет операцию: «read init.yaml: is a directory».
-        let want = named(&s.stderr).replace("(read init.yaml: ", "(");
-        assert_eq!(text(err), want, "{}", s.name);
-        assert_eq!(code, s.code, "{}", s.name);
-        let (mut got, mut after) = (BTreeMap::new(), BTreeMap::new());
-        files(&dir, &dir.join("Data/fdb"), &mut got);
-        files(&dir, &dir.join("Data/backup"), &mut got);
-        assert_eq!(got, s.files, "{}", s.name);
-        files(&dir, &dir, &mut after);
-        if !s.stdout.contains("restored ") {
-            assert_eq!(after, before, "{}: отчёт ничего не меняет", s.name);
-        }
+#[test]
+fn records_come_back_from_the_daily_copies() {
+    let s = Stand::new();
+    s.damage(&s.file(), "'u1','u2','u4'");
+    s.damage(&s.copy(1), "'u2'");
+    let (d1, d2) = (date(1), date(2));
+    let found = format!(
+        "scanning buckets…
+3 unreadable bucket(s):
+  a:a
+      restorable from: {d1} (2 records), {d2} (1 records)
+  b:b
+      restorable from: {d2} (1 records)
+      also damaged in: {d1}
+  c:c
+      NO SNAPSHOT at all; its records come back on the next sweep
+"
+    );
+    // Отчёт ничего не меняет.
+    for _ in 0..2 {
+        let hint = "2 of 3 have a readable snapshot. Re-run with --mode=restore to use it.";
+        assert_eq!(s.run(&[]), (1, format!("{found}\n{hint}\n")));
     }
+    // Один ключ, копия за выбранный день.
+    let (code, out) = s.run(&["--mode=restore", "--key= a:a ", "--date", &d2]);
+    assert_eq!(code, 1, "{out}");
+    let done = format!(
+        "  restored a:a from {d2} (1 records)\n\n1 restored, 0 failed, 2 unreadable bucket(s) left\n"
+    );
+    assert!(out.ends_with(&done), "{out}");
+    assert_eq!(s.urls("a:a"), ["u1"]);
+    // Самая новая копия бывает и у ключа, который читается.
+    let (_, out) = s.run(&["--mode=restore", "--key=a:a"]);
+    assert!(
+        out.contains(&format!("restored a:a from {d1} (2 records)")),
+        "{out}"
+    );
+    assert_eq!(s.urls("a:a"), ["u1", "u3"]);
+
+    let (code, out) = s.run(&["--mode=restore"]);
+    assert_eq!(code, 1);
+    let done = format!(
+        "
+  restored b:b from {d2} (1 records)
+  FAILED c:c: filedb: no snapshot holds a readable copy of c:c
+
+1 restored, 1 failed, 1 unreadable bucket(s) left
+"
+    );
+    assert!(out.ends_with(&done), "{out}");
+    // c:c вернёт обход трекера: раздача пишется поверх испорченной.
+    put(&s.open(), "c:c", &["u4"]);
+    assert_eq!(s.run(&["--mode=restore"]).0, 0);
+    // День выбирают и для всех сразу.
+    s.damage(&s.file(), "'u1','u3'");
+    let (code, out) = s.run(&["--mode=restore", "--date", &d2]);
+    let done = format!("  restored a:a from {d2} (1 records)\n");
+    assert!(code == 0 && out.contains(&done), "{out}");
+    // Испорченного не осталось, но просьба не выполнена.
+    let (code, out) = s.run(&["--mode=restore", "--key=ab"]);
+    let end = "\n0 restored, 1 failed, 0 unreadable bucket(s) left\n";
+    assert!(code == 1 && out.ends_with(end), "{out}");
+}
+
+#[test]
+fn a_bucket_damaged_everywhere() {
+    let s = Stand::new();
+    s.damage(&s.file(), "'u2'");
+    s.damage(&s.copy(1), "'u2'");
+    s.damage(&s.copy(2), "'u2'");
+    let (code, out) = s.run(&["--key=b:b"]);
+    let damaged = format!("{}, {}", date(1), date(2));
+    let want = format!("      NO READABLE SNAPSHOT; present but damaged in: {damaged}\n");
+    assert!(code == 1 && out.contains(&want), "{out}");
+    let (code, out) = s.run(&["--mode=restore", "--key=ab"]);
+    assert_eq!(code, 1);
+    let want = "  FAILED ab: filedb: key required, format name:originalname\n";
+    assert!(out.contains(want), "{out}");
+}
+
+/// Портит страницу файла, где лежат строки таблицы `releases`.
+fn damage_file(file: &Path) {
+    let root: i64 = {
+        let base = Connection::open(file).unwrap();
+        base.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let sql = "SELECT rootpage FROM sqlite_schema WHERE name='releases'";
+        base.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let mut bytes = std::fs::read(file).unwrap();
+    let page = 4096 * (usize::try_from(root).unwrap() - 1);
+    bytes[page..page + 4096].fill(0xaa);
+    std::fs::write(file, bytes).unwrap();
+}
+
+#[test]
+fn a_damaged_file_is_replaced_with_a_copy() {
+    let s = Stand::new();
+    damage_file(&s.file());
+    let damaged = std::fs::read(s.file()).unwrap();
+    damage_file(&s.copy(1));
+    let (d1, d2) = (date(1), date(2));
+    let (code, out) = s.run(&[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("Data/ulov.db is damaged:\n  "), "{out}");
+    assert!(out.contains(&format!("copy of {d1}: ")), "{out}");
+    assert!(!out.contains(&format!("copy of {d1}: sound")), "{out}");
+    let hint = "Stop ulov and re-run with --mode=restore to put the newest sound copy in place.";
+    let end = format!("copy of {d2}: sound\n\n{hint}\n");
+    assert!(out.ends_with(&end), "{out}");
+    assert_eq!(std::fs::read(s.file()).unwrap(), damaged);
+
+    // За выбранный день целой копии нет: ничего не меняется.
+    let (code, out) = s.run(&["--mode=restore", "--date", &d1]);
+    assert!(
+        code == 1 && out.ends_with("\nFAILED: no sound copy\n"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read(s.file()).unwrap(), damaged);
+
+    let (code, out) = s.run(&["--mode=restore"]);
+    assert_eq!(code, 0, "{out}");
+    let end =
+        format!("\nrestored from the copy of {d2}; the damaged file is Data/ulov.db.damaged\n");
+    assert!(out.ends_with(&end), "{out}");
+    let aside = s.data().join("ulov.db.damaged");
+    assert_eq!(std::fs::read(aside).unwrap(), damaged);
+    assert_eq!(s.urls("a:a"), ["u1"]);
+    assert_eq!(s.run(&[]).0, 0);
+    // Копия — на месте, её взяли не насовсем.
+    assert!(s.copy(2).exists());
+}
+
+/// Порча, которая чтению пока не мешает: её видит только проверка файла.
+#[test]
+fn a_file_damage_that_only_the_check_sees() {
+    let s = Stand::new();
+    // Число свободных страниц в заголовке файла.
+    let mut bytes = std::fs::read(s.file()).unwrap();
+    bytes[36..40].copy_from_slice(&7_u32.to_be_bytes());
+    std::fs::write(s.file(), bytes).unwrap();
+    assert_eq!(s.urls("a:a"), ["u1"]);
+    let (code, out) = s.run(&[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("Data/ulov.db is damaged:\n  "), "{out}");
+}
+
+/// Файл, который не база вовсе, и файл, которого нет.
+#[test]
+fn no_database_at_all() {
+    let s = Stand::new();
+    std::fs::write(s.file(), "not a database at all".repeat(1000)).unwrap();
+    assert_eq!(s.run(&[]).0, 0);
+    std::fs::remove_file(s.file()).unwrap();
+    let (code, out) = s.run(&[]);
+    assert_eq!(code, 0);
+    assert!(
+        out.starts_with("Data/ulov.db is damaged:\n  the file is missing\n"),
+        "{out}"
+    );
+    assert_eq!(s.run(&["--mode=restore"]).0, 0);
+    assert_eq!(s.urls("a:a"), ["u1", "u3"]);
+
+    // Копий нет: чинить нечем.
+    std::fs::remove_dir_all(s.data().join("backup")).unwrap();
+    std::fs::write(s.file(), "not a database at all".repeat(1000)).unwrap();
+    let (code, out) = s.run(&[]);
+    assert!(code == 1 && out.ends_with("\n\nNO SOUND COPY\n"), "{out}");
+    std::fs::remove_file(s.file()).unwrap();
+    for dir in [s.dir.path(), s.data().as_path()] {
+        let (code, out, err) = maintain(dir, &["--mode=restore"]);
+        assert_eq!((code, out.as_str()), (2, ""));
+        assert!(
+            err.starts_with("maintain: no Data/ulov.db here\nRun this from"),
+            "{err}"
+        );
+    }
+    // Команда базу не заводит.
+    assert!(!s.file().exists());
+}
+
+/// База другой версии — не порча: копия на её место не встаёт.
+#[test]
+fn a_base_of_a_newer_version_is_left_alone() {
+    let s = Stand::new();
+    sql(&s.file(), "PRAGMA user_version=99");
+    let (code, out, err) = maintain(s.dir.path(), &["--mode=restore"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(
+        err.starts_with("maintain: database: the file is of version 99"),
+        "{err}"
+    );
 }

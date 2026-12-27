@@ -5,8 +5,8 @@
 //! UDP — «соединение» (пакетов оно не шлёт, так что это проверка имени и
 //! порта). Годные пишутся по алфавиту через `\n`. Отдаёт их `/trackers.txt`.
 //!
-//! Как в Go, идёт только при `evercache.enable` и `validHour <= 0` (по конфигу
-//! при запуске): через 20 с после старта, затем раз в час.
+//! Идёт через 20 с после старта, затем раз в час, пока в живом конфиге
+//! `trackerslist: true`. У Go это побочное действие `evercache.validHour: 0`.
 //!
 //! Отличие от Go: каждый адрес проверяется один раз за прогон. Go проверяет его
 //! при каждом появлении в magnet — тысячи запросов к одному трекеру, а у
@@ -41,28 +41,17 @@ const PERIOD: Duration = Duration::from_secs(3600);
 pub async fn run_trackers_cron(
     db: Arc<Db>,
     data_dir: std::path::PathBuf,
-    enabled: bool,
     mut stop: watch::Receiver<bool>,
 ) {
-    if !enabled {
-        return;
-    }
-    tokio::select! {
-        _ = stop.wait_for(|s| *s) => return,
-        _ = tokio::time::sleep(FIRST_RUN) => {}
-    }
-    if let Err(e) = run_once(&db, &data_dir, &stop).await {
-        tracing::warn!("trackers: error / {e}");
-    }
-    // Как `time.Ticker`, заведённый после первого прогона: такт раз в час,
-    // пропущенные такты не копятся.
-    let start = tokio::time::Instant::now() + PERIOD;
-    let mut ticker = tokio::time::interval_at(start, PERIOD);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pause = FIRST_RUN;
     loop {
         tokio::select! {
             _ = stop.wait_for(|s| *s) => return,
-            _ = ticker.tick() => {}
+            _ = tokio::time::sleep(pause) => {}
+        }
+        pause = PERIOD;
+        if !db.config().trackers_list {
+            continue;
         }
         if let Err(e) = run_once(&db, &data_dir, &stop).await {
             tracing::warn!("trackers: error / {e}");
@@ -84,11 +73,11 @@ pub async fn run_once(
         .map_err(|e| e.to_string())?;
     let mut checked: HashMap<String, bool> = HashMap::new();
     let mut trackers = BTreeSet::new();
-    for item in db.unordered_master_entries() {
+    for key in db.sorted_master_keys() {
         if *stop.borrow() {
             return Ok(());
         }
-        let (db, key) = (db.clone(), item.key);
+        let db = db.clone();
         let found = tokio::task::spawn_blocking(move || candidates(&db, &key))
             .await
             .ok()
@@ -129,7 +118,7 @@ pub async fn run_once(
 /// Адреса трекеров из magnet бакета, уже без негодных. Бакет не читается —
 /// `None`.
 fn candidates(db: &Db, key: &str) -> Option<Vec<String>> {
-    let bucket = db.open_read_no_cache(key).ok()?;
+    let bucket = db.open_read(key).ok()?;
     let mut out = Vec::new();
     for t in bucket.values().flatten() {
         let magnet = as_string(t.get("magnet"));

@@ -250,7 +250,7 @@ fn ctx_in(
     t.login.u = user.into();
     t.login.p = "secret".into();
     t.parse_delay = 0;
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), flare);
     let ctx = Arc::new(Ctx::new(cfg, db, fetcher, dir.path()));
     ctx.skip_fixed_pauses();

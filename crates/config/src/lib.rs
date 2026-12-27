@@ -16,8 +16,8 @@ pub use edit::{save_tracker_host, with_tracker_host};
 pub use parse::{go_quote, parse_into};
 pub use perm::{UnixMode, set_unix_mode};
 pub use types::{
-    Config, Evercache, FlareSolverrGoConfig, LoginSettings, ProxySettings, TorznabSettings,
-    TrackerSettings, Trackers, TracksIntervalConfig,
+    Config, FlareSolverrGoConfig, LoginSettings, ProxySettings, TorznabSettings, TrackerSettings,
+    Trackers, TracksIntervalConfig,
 };
 pub use write::marshal_yaml;
 

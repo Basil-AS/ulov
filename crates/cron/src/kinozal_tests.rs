@@ -652,7 +652,7 @@ fn ctx_with(
     ts.login.p = password.into();
     ts.cookie = cookie.into();
     ts.parse_delay = 0;
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), flare);
     let ctx = Arc::new(Ctx::new(cfg, db, fetcher, dir.path()));
     ctx.skip_fixed_pauses();
@@ -1142,7 +1142,7 @@ async fn the_login_post_is_sent_in_standard_mode_even_when_the_tracker_uses_the_
     ts.fetch_mode = "flaresolverr".into();
     ts.login.u = "someone".into();
     ts.login.p = "secret".into();
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), flare);
     let ctx = Arc::new(Ctx::new(cfg, db, fetcher, dir.path()));
     ctx.skip_fixed_pauses();

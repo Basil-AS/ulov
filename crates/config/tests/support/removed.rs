@@ -1,9 +1,11 @@
 //! Настройки jacred-go, которых здесь нет: рантайм Go, TorrServer, ключи, которые
-//! не читал и сам jacred-go, и секция неперенесённого Viruseproject. Старый файл с
-//! ними загружается, но обратно они не пишутся. Функции убирают их из эталонов Go.
+//! не читал и сам jacred-go, секция неперенесённого Viruseproject, раскладка файлов
+//! базы и кэш бакетов. Старый файл с ними загружается, но обратно они не пишутся.
+//! Функции убирают их из эталонов Go и дописывают ключ `trackerslist`, которого у Go
+//! нет.
 
 /// Ключи верхнего уровня.
-const TOP: [&str; 9] = [
+const TOP: [&str; 11] = [
     "web",
     "log",
     "memlimit",
@@ -13,6 +15,8 @@ const TOP: [&str; 9] = [
     "tsuri",
     "flaresolverr",
     "Viruseproject",
+    "fdbPathLevels",
+    "evercache",
 ];
 /// Ключи внутри секции трекера и записи `globalproxy`.
 const NESTED: [&str; 2] = ["reqMinute", "BypassOnLocal"];
@@ -35,12 +39,15 @@ pub fn yaml(text: &str) -> String {
         let (indent, k) = key(line);
         if indent == 0 && TOP.contains(&k) {
             while lines.next_if(|l| l.starts_with(' ')).is_some() {}
-            // Пустая строка после секции трекера.
-            if k == "Viruseproject" {
+            // Пустая строка после секции.
+            if ["Viruseproject", "evercache"].contains(&k) {
                 lines.next_if(|l| *l == "\n");
             }
         } else if indent == 0 || !NESTED.contains(&k) {
             out.push_str(line);
+            if indent == 0 && k == "maxreadfile" {
+                out.push_str("trackerslist: false\n");
+            }
         }
     }
     out
@@ -67,6 +74,9 @@ pub fn json(text: &str) -> String {
             }
         } else if indent <= 2 || !NESTED.contains(&k) {
             out.push_str(line);
+            if indent == 2 && k == "maxreadfile" {
+                out.push_str("  \"trackerslist\": false,\n");
+            }
         }
     }
     out

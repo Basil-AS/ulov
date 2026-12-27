@@ -336,7 +336,7 @@ impl Env {
         cfg.trackers.rudub.parse_delay = 0;
         let data = dir.path().join("Data");
         std::fs::create_dir_all(&data).unwrap();
-        let db = Arc::new(Db::new(cfg.clone(), &data));
+        let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
         let fetcher = Fetcher::new(cfg.clone(), &data, Arc::new(NoFlare));
         let ctx = Arc::new(Ctx::new(cfg, db, fetcher, data));
         ctx.set_config_path(dir.path().join("init.yaml"));
@@ -366,7 +366,7 @@ impl Env {
     fn bucket(&self, name: &str, original: &str) -> Bucket {
         self.ctx
             .db
-            .open_read_or_empty(&name_to_hash(name, original))
+            .open_read(&name_to_hash(name, original))
             .unwrap()
     }
 
@@ -535,7 +535,7 @@ async fn new_episodes_and_reuploads() {
     let record = b.get_mut("https://rudub.world/article/10#1080p").unwrap();
     Arc::make_mut(record.as_mut().unwrap()).insert("magnet".into(), json!(" "));
     let key = name_to_hash("Симпсоны", "The Simpsons");
-    env.ctx.db.save_bucket(&key, b, GoTime::now());
+    env.ctx.db.save_bucket(&key, b, GoTime::now()).unwrap();
     env.parser.seen().clear();
     assert_eq!(env.run(1).await, "ok 1 +0 ~1 =0 !0");
     assert!(get("magnet").contains("&dn=fixed&"));
@@ -565,7 +565,7 @@ async fn old_records_move_to_the_new_address() {
             "ffprobe_tryingdata": 2, "sid": 2});
         b.insert(url.into(), t.as_object().cloned().map(Arc::new));
     }
-    env.ctx.db.save_bucket(&key, b, GoTime::now());
+    env.ctx.db.save_bucket(&key, b, GoTime::now()).unwrap();
 
     // 2160p — новая запись, 1080p — прежняя.
     assert_eq!(env.run(1).await, "ok 2 +2 ~1 =0 !0");

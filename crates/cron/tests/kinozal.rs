@@ -24,6 +24,10 @@ use ulov_filedb::Db;
 use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 
+#[path = "support/broken.rs"]
+mod broken;
+#[path = "support/copies.rs"]
+mod copies;
 #[path = "support/names.rs"]
 mod names;
 #[path = "support/voices.rs"]
@@ -235,7 +239,7 @@ fn quota_rows() -> String {
     .join("\n")
 }
 
-/// Бакет второй строки не читается (на его месте каталог).
+/// Бакет второй строки не читается.
 fn broken_rows() -> String {
     row("4510", "Перед / Before / 2020") + &row("4511", "Сломанный / Broken / 2020")
 }
@@ -552,10 +556,9 @@ fn take(state: &Shared, sort_log: bool) -> Value {
 }
 
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -664,7 +667,7 @@ async fn matches_go_parser() {
     std::fs::create_dir_all(data.join("temp")).unwrap();
     std::fs::write(data.join("temp/kinozal_taskParse.json"), planted_tasks()).unwrap();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let (cron, fetcher) = setup(cfg.clone(), db.clone(), &data, "");
     let start = GoTime::now();
     let ops = &want["ops"];
@@ -804,6 +807,8 @@ async fn matches_go_parser() {
             s.quota_mode = true;
             s.error_mode = "";
         }
+        // Под номером 4501 здесь другая раздача, «Успешный».
+        let old = copies::keep(&db, "тайга:тайга");
         let (c, _) = setup(cfg.clone(), db.clone(), &run_data, "uid=stub; pass=stub;");
         for name in ["first", "second"] {
             let reply = run(&c, "parse", "").await;
@@ -819,6 +824,7 @@ async fn matches_go_parser() {
                 "quota requests {name}"
             );
         }
+        old.put_back(&db);
     }
 
     for mode in ["status500", "empty", "wall", "noBrand", "cyrillic"] {
@@ -915,7 +921,7 @@ async fn matches_go_parser() {
             row.insert(field.into(), value);
             b.insert(url, Some(row.into()));
         }
-        db.save_bucket(&key, b, GoTime::now());
+        db.save_bucket(&key, b, GoTime::now()).unwrap();
         let (_run_dir, run_data) = tmp();
         state.lock().unwrap().error_mode = "";
         let (c, _) = setup(cfg.clone(), db.clone(), &run_data, "uid=stub; pass=stub;");
@@ -945,12 +951,14 @@ async fn matches_go_parser() {
     }
 
     // Кука из конфига без логина, запросы через alias, адреса записей — от host.
+    let (_other_dir, other) = tmp();
+    let other = Arc::new(Db::open(cfg.clone(), &other).unwrap());
     {
         let (_run_dir, run_data) = tmp();
         let mut cookie_cfg = config("http://kinozal.test/", "", "");
         cookie_cfg.trackers.kinozal.alias = format!(" {host}/ ");
         cookie_cfg.trackers.kinozal.cookie = " uid=stub; pass=stub; ".into();
-        let (c, _) = setup(cookie_cfg, db.clone(), &run_data, "");
+        let (c, _) = setup(cookie_cfg, other.clone(), &run_data, "");
         let reply = run(&c, "parse", "").await;
         assert_eq!(reply.status, 200, "configCookie: {}", reply.body);
         assert_eq!(reply.body, expected_parse(&want["configCookie"]["result"]));
@@ -971,14 +979,7 @@ async fn matches_go_parser() {
     // ошибка, и запись «Перед» тоже не пишется; parselatest — ошибка записи
     // страницы, обход идёт дальше.
     {
-        let path = db.path_db(&ulov_filedb::name_to_hash("Сломанный", ""));
-        std::fs::create_dir_all(&path).unwrap();
-        let rel = path
-            .strip_prefix(&data)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(rel, want["broken"]["path"].as_str().unwrap());
+        broken::add(&db, &ulov_filedb::name_to_hash("Сломанный", ""));
         let (_run_dir, run_data) = tmp();
         state.lock().unwrap().error_mode = "broken";
         let (c, _) = setup(cfg.clone(), db.clone(), &run_data, "uid=stub; pass=stub;");
@@ -986,20 +987,17 @@ async fn matches_go_parser() {
         let golden = &want["broken"]["result"];
         assert_eq!(reply.status, 500, "broken: {}", reply.body);
         assert_eq!(reply.body["status"], golden["status"]);
-        // Текст ошибки чтения — от своего filedb; путь бакета тот же.
-        assert!(golden["error"].as_str().unwrap().contains(&rel));
-        assert!(
-            reply.body["error"].as_str().unwrap().contains(&rel),
-            "{}",
-            reply.body
-        );
+        // Текст ошибки чтения — от своей базы.
+        assert!(reply.body["error"].is_string(), "{}", reply.body);
         assert_eq!(take(&state, false), want["broken"]["requests"]);
         let reply = run(&c, "parselatest", "pages=1").await;
         assert_eq!(reply.body, expected_text(&want["broken"]["parselatest"]));
         assert_eq!(take(&state, false), want["broken"]["parselatestRequests"]);
+        broken::remove(&db);
     }
 
-    let got = dump(&db, &host, start);
+    let mut got = dump(&db, &host, start);
+    copies::merge(&mut got, dump(&other, &host, start));
     let expected = want["bucketsEnd"].as_object().unwrap();
     assert_eq!(
         got.keys().collect::<Vec<_>>(),

@@ -14,16 +14,14 @@ const DAY3: &str = "2026-10-03T00:00:00Z";
 const INDEXED: i64 = 1_700_000_000;
 
 fn open(dir: &Path) -> Db {
-    std::fs::create_dir_all(dir.join("fdb")).unwrap();
-    let db = Db::new(Config::default(), dir);
-    db.rebuild_indexes().unwrap();
-    db
+    Db::open(Config::default(), dir).unwrap()
 }
 
 fn tidy(db: &Db) -> (usize, usize) {
-    let done = db.tidy(&AtomicBool::new(false)).unwrap();
+    let pass = || db.tidy(&AtomicBool::new(false)).unwrap();
+    let done = pass().unwrap();
     // Второй проход не находит ничего.
-    assert_eq!(db.tidy(&AtomicBool::new(false)), Some(Tidied::default()));
+    assert_eq!(pass(), Some(Tidied::default()));
     (done.renamed, done.outdated)
 }
 
@@ -46,10 +44,11 @@ fn key(r: &Value) -> String {
 /// Записи — в бакеты по их собственным именам, как их клал парсер.
 fn put(db: &Db, rows: &[Value], at: i64) {
     for r in rows {
-        let mut b = db.open_read_or_empty(&key(r)).unwrap();
+        let mut b = db.open_read(&key(r)).unwrap();
         let t = r.as_object().unwrap().clone().into();
         b.insert(r["url"].as_str().unwrap().into(), Some(t));
-        db.save_bucket(&key(r), b, GoTime::from_unix(at, 0));
+        db.save_bucket(&key(r), b, GoTime::from_unix(at, 0))
+            .unwrap();
     }
 }
 
@@ -109,9 +108,9 @@ fn a_release_moves_to_its_clean_name_with_the_newest_copy() {
     for field in ["name", "_sn", "title", "magnet", "createTime", "updateTime"] {
         assert_eq!(t[field], newest[field], "{field}");
     }
-    // Прежних бакетов нет ни в индексе, ни на диске; чужая запись на месте.
+    // Прежних имён нет, чужая запись на месте.
     assert_eq!(all(&db).len(), 2);
-    assert!(!db.path_db("ноктюрн:nocturne01x09").exists());
+    assert_eq!(db.key_count(), 2);
     assert_eq!(db.open_read(&key(&neighbour)).unwrap().len(), 1);
     assert_eq!(
         db.master_entries()[&key(&neighbour)].update_time,
@@ -119,11 +118,6 @@ fn a_release_moves_to_its_clean_name_with_the_newest_copy() {
     );
     // Время нового бакета — время записи, а не «сейчас».
     assert_eq!(time(&db, "ноктюрн:nocturne"), DAY3);
-
-    // Всё это есть и на диске.
-    let before = all(&db);
-    drop(db);
-    assert_eq!(all(&open(tmp.path())), before);
 }
 
 #[test]
@@ -211,8 +205,11 @@ fn the_best_copy_stays() {
         for order in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let db = open(tmp.path());
-            // Самая новая раздача — с kinozal.guru, а из будущего — ошибка.
+            // Самая новая раздача — с kinozal.guru, а из будущего — ошибка. Служебные
+            // обходы меняют `updateTime`, и по нему новее всех прежний хост.
             let fresh = kinozal("https://kinozal.guru/details.php?id=2", "Fresh", DAY3);
+            let touched = kinozal("https://kinozal.tv/details.php?id=4", "Touched", DAY1);
+            let touched = updated(touched, "2026-11-01T00:00:00Z");
             let future = kinozal(
                 "https://kinozal.tv/details.php?id=3",
                 "Future",
@@ -231,13 +228,17 @@ fn the_best_copy_stays() {
                 }
             }
             put(&db, &rows, INDEXED);
-            put(&db, &[fresh.clone(), future.clone()], INDEXED);
+            put(
+                &db,
+                &[fresh.clone(), future.clone(), touched.clone()],
+                INDEXED,
+            );
             assert_eq!(tidy(&db), (0, copies.len() - 1), "{what}");
             if what == "одинаковые" {
-                assert_eq!(all(&db).len(), 3);
+                assert_eq!(all(&db).len(), 4);
                 continue;
             }
-            let mut want: Vec<_> = [&rows[0], &fresh, &future]
+            let mut want: Vec<_> = [&rows[0], &fresh, &future, &touched]
                 .map(|r| (key(r), r["url"].as_str().unwrap().to_owned()))
                 .into();
             want.sort();
@@ -349,7 +350,8 @@ fn one_wrong_record_of_two_is_found() {
         let url = r["url"].as_str().unwrap().to_owned();
         b.insert(url, Some(r.as_object().unwrap().clone().into()));
     }
-    db.save_bucket("ноктюрн:nocturne", b, GoTime::now());
+    db.save_bucket("ноктюрн:nocturne", b, GoTime::now())
+        .unwrap();
     assert_eq!(tidy(&db), (1, 0));
     let b = db.open_read("ноктюрн:nocturne").unwrap();
     assert_eq!(urls(&b), [one, two]);
@@ -372,8 +374,8 @@ fn a_record_that_keeps_its_key_is_fixed_in_place() {
     );
 }
 
-/// Перенос оборвался между двумя записями на диск: раздача лежит под обоими
-/// именами. Следующий убирает лишнее; более новую запись парсера не трогает.
+/// Перенос оборвался посередине: раздача лежит под обоими именами. Следующий убирает
+/// лишнее; более новую запись парсера не трогает.
 #[test]
 fn an_interrupted_move_is_finished() {
     let tmp = tempfile::tempdir().unwrap();
@@ -387,56 +389,34 @@ fn an_interrupted_move_is_finished() {
         ],
         INDEXED,
     );
-    // И пустой бакет, который остался в индексе.
-    db.save_bucket(
-        "пусто:пусто",
-        Bucket::from([("x".into(), None)]),
-        GoTime::now(),
-    );
-    db.flush_dirty_buckets();
-    std::fs::copy(empty_bucket(tmp.path()), db.path_db("пусто:пусто")).unwrap();
-    db.evict_cache(100);
     assert_eq!(tidy(&db), (1, 1));
     let b = db.open_read("ноктюрн:nocturne").unwrap();
     assert_eq!(b[url].as_ref().unwrap()["createTime"], DAY2);
     assert_eq!(all(&db), [("ноктюрн:nocturne".into(), url.into())]);
-    assert!(!db.path_db("пусто:пусто").exists());
 }
 
-/// Файл бакета без записей.
-fn empty_bucket(dir: &Path) -> std::path::PathBuf {
-    let other = open(&dir.join("other"));
-    other.save_bucket("a:a", Bucket::from([("x".into(), None)]), GoTime::now());
-    other.save_bucket("a:a", Bucket::new(), GoTime::now());
-    other.path_db("a:a")
-}
-
-/// Новый бакет не читается — запись остаётся на прежнем месте. Испорченный бакет
-/// проход не трогает.
+/// Испорченный бакет проход не трогает, а если таков новый, запись остаётся на
+/// прежнем месте.
 #[test]
 fn nothing_is_lost_when_a_bucket_is_broken() {
     let tmp = tempfile::tempdir().unwrap();
     let db = open(tmp.path());
-    let url = "https://toloka.to/t1";
+    let (one, two) = ("https://toloka.to/t1", "https://toloka.to/t2");
     put(
         &db,
         &[
-            row("toloka", url, "Nocturne [S01]", DAY1),
-            row("toloka", "https://toloka.to/t2", "Broken", DAY1),
+            row("toloka", one, "Nocturne [S01]", DAY1),
+            row("toloka", two, "Nocturne", DAY1),
         ],
         INDEXED,
     );
-    db.flush_dirty_buckets();
-    db.evict_cache(100);
-    std::fs::write(db.path_db("ноктюрн:broken"), b"broken").unwrap();
-    std::fs::create_dir_all(db.path_db("ноктюрн:nocturne")).unwrap();
-    assert_eq!(tidy(&db), (0, 0));
+    let base = rusqlite::Connection::open(tmp.path().join("ulov.db")).unwrap();
+    base.execute("UPDATE releases SET body='broken' WHERE url=?1", [two])
+        .unwrap();
+    db.tidy(&AtomicBool::new(false)).unwrap_err();
     assert_eq!(db.open_read("ноктюрн:nocturnes01").unwrap().len(), 1);
-    assert_eq!(
-        std::fs::read(db.path_db("ноктюрн:broken")).unwrap(),
-        b"broken"
-    );
-    assert!(db.has_key("ноктюрн:broken"));
+    db.open_read("ноктюрн:nocturne").unwrap_err();
+    assert_eq!(db.key_count(), 2);
 }
 
 /// Имени не остаётся совсем — запись не трогается.
@@ -467,6 +447,6 @@ fn a_stopped_pass_changes_nothing() {
         INDEXED,
     );
     let before = all(&db);
-    assert_eq!(db.tidy(&AtomicBool::new(true)), None);
+    assert_eq!(db.tidy(&AtomicBool::new(true)).unwrap(), None);
     assert_eq!(all(&db), before);
 }

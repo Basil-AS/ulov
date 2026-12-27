@@ -245,14 +245,10 @@ impl Parser {
                 continue;
             }
             if !buckets.contains_key(&key) {
-                let db = self.ctx.db.clone();
-                let k = key.clone();
-                match tokio::task::spawn_blocking(move || db.open_draft(&k)).await {
-                    Ok(Ok(b)) => {
-                        buckets.insert(key.clone(), b);
-                    }
-                    _ => return n,
-                }
+                let Ok(b) = self.ctx.open_draft(&key).await else {
+                    return n;
+                };
+                buckets.insert(key.clone(), b);
             }
             let url = as_string(incoming.get("url")).into_owned();
             if url.is_empty() {
@@ -315,15 +311,8 @@ impl Parser {
                 n.updated += 1;
             }
         }
-        let db = self.ctx.db.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            for (key, when) in changed {
-                if let Some(b) = buckets.remove(&key) {
-                    db.save_draft(&key, b, when);
-                }
-            }
-        })
-        .await;
+        // Ошибка — в журнале: в ответ её, как и в Go, не пишем.
+        let _ = self.ctx.save_drafts(buckets, changed).await;
         n
     }
 

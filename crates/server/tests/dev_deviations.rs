@@ -1,7 +1,7 @@
 //! Осознанные отличия `/dev/*` от Go, которых эталон `dev.rs` не покрывает: в
 //! Go эти случаи теряют записи или вешают процесс, и сравнивать там не с чем.
 //! Поведение Go для каждого проверено на jacred-go (см. `crates/server/src/dev.rs`).
-//! В конце — случаи, которые эталону недоступны (другой конфиг, кэш бакетов);
+//! В конце — случаи, которые эталону недоступны (другой конфиг);
 //! там поведение — как в Go по исходнику `server/admin.go`.
 
 use std::path::Path;
@@ -19,7 +19,7 @@ fn server(dir: &Path, yaml: &str) -> Arc<Server> {
     std::fs::create_dir_all(&data).unwrap();
     let (cfg, warnings) = ulov_config::parse(yaml);
     assert!(warnings.is_empty(), "{warnings:?}");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let tracks = Arc::new(TracksDb::new(&data));
     let version = VersionInfo {
         version: "dev".into(),
@@ -60,7 +60,8 @@ fn rec(tracker: &str, url: &str, name: &str, orig: &str, updated: &str) -> Torre
 fn put(db: &Db, name: &str, orig: &str, rows: Vec<(String, Option<Torrent>)>) -> String {
     let key = name_to_hash(name, orig);
     let rows = rows.into_iter().map(|(url, t)| (url, t.map(Arc::new)));
-    db.save_bucket(&key, rows.collect::<Bucket>(), GoTime::now());
+    db.save_bucket(&key, rows.collect::<Bucket>(), GoTime::now())
+        .unwrap();
     key
 }
 
@@ -104,7 +105,6 @@ async fn renames_in_a_big_bucket_lose_nothing() {
             format!("http://selezen.top/relizy-ot-selezen/{i}-x.html")
         }),
     );
-    s.db.save_changes_to_file_now().unwrap();
 
     for (path, key, host) in [
         ("/dev/fixkinozalurls", &kz, "https://kinozal.tv/"),
@@ -151,7 +151,6 @@ async fn an_animelayer_http_https_pair_keeps_the_newer() {
                 (u(new), Some(newer)),
             ],
         );
-        s.db.save_changes_to_file_now().unwrap();
         let (_, body) = get(&s, "/dev/fixanimelayerduplicates").await;
         assert_eq!(
             body,
@@ -183,7 +182,6 @@ async fn a_migration_into_the_same_lock_group_does_not_hang() {
             Some(rec("rutor", "https://rutor.test/1", "Тот же", "Same", T1)),
         )],
     );
-    s.db.save_changes_to_file_now().unwrap();
     let (code, body) = get(
         &s,
         "/dev/removebucket?key=%D1%82%D0%BE%D1%82%D0%B6%D0%B5:same&migrateName=%D0%A2%D0%BE%D1%82%20%D0%B6%D0%B5&migrateOriginalname=Same",
@@ -211,98 +209,11 @@ async fn a_record_without_url_survives_a_migration() {
         "Own",
         vec![("https://rutor.test/nourl".into(), Some(t))],
     );
-    s.db.save_changes_to_file_now().unwrap();
     let (_, body) = get(&s, "/dev/fixemptysearchfields").await;
     assert_eq!(body["migrated"], 1, "{body}");
     assert!(s.db.open_read(&src).unwrap().is_empty());
     let dst = s.db.open_read(&name_to_hash("Другое", "Other")).unwrap();
     assert!(dst.contains_key("https://rutor.test/nourl"), "{dst:?}");
-}
-
-/// Go чистит `null` в файле мимо несохранённой версии бакета (при записи на
-/// диск они вернутся) и затем перечитывает индекс с диска, теряя всё
-/// сохранённое после последней записи `masterDb.bz`. Здесь меняется последняя
-/// версия, а индекс не трогается.
-#[tokio::test(flavor = "multi_thread")]
-async fn remove_null_values_edits_the_pending_version() {
-    let tmp = tempfile::tempdir().unwrap();
-    let s = server(tmp.path(), "");
-    let saved = put(
-        &s.db,
-        "Записан",
-        "Saved",
-        vec![
-            ("https://rutor.test/a".into(), None),
-            (
-                "https://rutor.test/b".into(),
-                Some(rec("rutor", "https://rutor.test/b", "Записан", "Saved", T1)),
-            ),
-        ],
-    );
-    s.db.save_changes_to_file_now().unwrap();
-    // Не записан на диск и не попал в masterDb.bz.
-    let pending = put(
-        &s.db,
-        "Ждёт",
-        "Pending",
-        vec![
-            ("https://rutor.test/c".into(), None),
-            (
-                "https://rutor.test/d".into(),
-                Some(rec("rutor", "https://rutor.test/d", "Ждёт", "Pending", T1)),
-            ),
-        ],
-    );
-    assert!(s.db.has_unflushed(&pending));
-    let (code, body) = get(&s, "/dev/removenullvalues").await;
-    assert_eq!(code, 200);
-    assert_eq!(body, json!({"ok": true, "removed": 2, "affectedFiles": 2}));
-    for key in [&saved, &pending] {
-        let b = s.db.open_read(key).unwrap();
-        assert_eq!(b.len(), 1, "{key}: {b:?}");
-        assert!(b.values().all(Option::is_some));
-        assert!(
-            s.db.master_keys_where(|k| k == key.as_str()).len() == 1,
-            "{key} пропал из индекса"
-        );
-    }
-    let raw = std::fs::read(s.db.path_db(&pending)).unwrap();
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&raw[..]), &mut text).unwrap();
-    assert!(!text.contains("null"), "{text}");
-}
-
-/// Бакет, у которого есть несохранённая версия, не восстанавливается: она
-/// легла бы поверх. Так и в Go; эталон этого не видит (каждый запрос `/dev`
-/// пишет базу на диск).
-#[tokio::test(flavor = "multi_thread")]
-async fn restore_refuses_a_bucket_with_unflushed_changes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let s = server(tmp.path(), "");
-    let key = put(
-        &s.db,
-        "Ждёт",
-        "Pending",
-        vec![(
-            "https://rutor.test/x".into(),
-            Some(rec("rutor", "https://rutor.test/x", "Ждёт", "Pending", T1)),
-        )],
-    );
-    let (code, body) = get(
-        &s,
-        &format!(
-            "/dev/restorebucket?key={}",
-            ulov_filedb::gourl::query_escape(key.as_bytes())
-        ),
-    )
-    .await;
-    assert_eq!(code, 500);
-    assert_eq!(
-        body["error"],
-        format!(
-            "filedb: {key} has unflushed changes — run /jsondb/save first, or they would overwrite the restore"
-        )
-    );
 }
 
 /// Go строит название из названия вместе с хвостом « | трекер» и дописывает
@@ -326,7 +237,6 @@ async fn fix_knaben_names_is_idempotent() {
         "Old Film 2019 1080P",
         vec![("https://knaben.test/1".into(), Some(t))],
     );
-    s.db.save_changes_to_file_now().unwrap();
     let (_, first) = get(&s, "/dev/fixknabennames").await;
     assert_eq!(
         first,
@@ -363,7 +273,6 @@ async fn knaben_names_are_clean() {
         "Чаки / Chucky",
         vec![(url.into(), Some(t))],
     );
-    s.db.save_changes_to_file_now().unwrap();
     for updated in [1, 0] {
         let (_, r) = get(&s, "/dev/fixknabennames").await;
         assert_eq!(
@@ -412,7 +321,6 @@ async fn a_bucket_with_only_a_null_is_rewritten() {
             ),
         ],
     );
-    s.db.save_changes_to_file_now().unwrap();
     let (_, body) = get(&s, "/dev/updatesize").await;
     assert_eq!(body, json!({"ok": true, "updated": 0}));
     let b = s.db.open_read(&key).unwrap();
@@ -436,7 +344,6 @@ async fn selezen_urls_default_to_selezen_top() {
             "Selezen",
             vec![(u.into(), Some(rec("selezen", u, "Селезень", "Selezen", T1)))],
         );
-        s.db.save_changes_to_file_now().unwrap();
         let (_, body) = get(&s, "/dev/fixselezenurls").await;
         assert_eq!(body["urlsFixed"], 1, "{yaml}: {body}");
         let b = s.db.open_read(&key).unwrap();
@@ -445,32 +352,6 @@ async fn selezen_urls_default_to_selezen_top() {
             "{yaml}: {b:?}"
         );
     }
-}
-
-const EVERCACHE: &str = "evercache:\n  enable: true\n  validHour: 1\n";
-
-/// С кэшем бакетов: чтение после `removenullvalues` не отдаёт старую версию.
-#[tokio::test(flavor = "multi_thread")]
-async fn remove_null_values_drops_the_cached_copy() {
-    let tmp = tempfile::tempdir().unwrap();
-    let s = server(tmp.path(), EVERCACHE);
-    let key = put(
-        &s.db,
-        "Кэш",
-        "Cache",
-        vec![
-            ("https://rutor.test/null".into(), None),
-            (
-                "https://rutor.test/ok".into(),
-                Some(rec("rutor", "https://rutor.test/ok", "Кэш", "Cache", T1)),
-            ),
-        ],
-    );
-    s.db.save_changes_to_file_now().unwrap();
-    assert_eq!(s.db.open_read(&key).unwrap().len(), 2);
-    let (_, body) = get(&s, "/dev/removenullvalues").await;
-    assert_eq!(body["removed"], 1, "{body}");
-    assert_eq!(s.db.open_read(&key).unwrap().len(), 1);
 }
 
 /// `updatedetails` считает озвучки и языки заново и у обработанной записи (Go
@@ -520,66 +401,74 @@ async fn update_details_recomputes_voices() {
     assert_eq!(s.db.open_read(&key).unwrap(), b);
 }
 
-/// Массовый обход пишет на диск порциями. У Go все изменённые бакеты ждут в памяти,
-/// и на базе в 593 тысячи бакетов это больше 16 ГБ.
+/// Go чистит `null` и затем перечитывает индекс с диска, теряя всё сохранённое
+/// после последней записи `masterDb.bz`.
 #[tokio::test(flavor = "multi_thread")]
-async fn bulk_rewrites_do_not_pile_up_in_memory() {
+async fn remove_null_values_keeps_the_index() {
     let tmp = tempfile::tempdir().unwrap();
     let s = server(tmp.path(), "");
-    for i in 0..1200 {
-        let url = format!("https://rutor.test/{i}");
-        let t = rec("rutor", &url, &format!("Имя {i}"), "Name", T1);
-        put(&s.db, &format!("Имя {i}"), "Name", vec![(url, Some(t))]);
-    }
-    assert_eq!(s.db.flush_dirty_buckets(), 1200);
-    for op in ["resetchecktime", "fixknabennames"] {
-        let job = tokio::spawn({
-            let s = s.clone();
-            async move { get(&s, &format!("/dev/{op}")).await.0 }
-        });
-        let mut most = 0;
-        while !job.is_finished() {
-            most = most.max(s.db.dirty_count());
-            tokio::time::sleep(Duration::from_micros(200)).await;
-        }
-        assert_eq!(job.await.unwrap(), 200);
-        assert!(most <= 510, "{op}: в памяти {most} бакетов");
-        // Для второго обхода — раздачи, которые он переносит в другие бакеты.
-        for i in 0..1200 {
-            let url = format!("https://knaben.test/{i}");
-            let t = rec("knaben", &url, &format!("Имя {i}"), "Name", T1);
-            put(&s.db, &format!("Имя {i}"), "Name", vec![(url, Some(t))]);
-        }
-        s.db.flush_dirty_buckets();
-    }
+    let row = |u: &str| (u.to_owned(), Some(rec("rutor", u, "Нули", "Nulls", T1)));
+    let key = put(
+        &s.db,
+        "Нули",
+        "Nulls",
+        vec![
+            ("https://rutor.test/a".into(), None),
+            row("https://rutor.test/b"),
+        ],
+    );
+    let index = s.db.master_entries();
+    let (_, body) = get(&s, "/dev/removenullvalues").await;
+    assert_eq!(body, json!({"ok": true, "removed": 1, "affectedFiles": 1}));
+    assert_eq!(s.db.open_read(&key).unwrap().len(), 1);
+    assert_eq!(s.db.master_entries(), index);
 }
 
-/// С кэшем бакетов: чтение после восстановления отдаёт копию из снимка.
+/// Бакет возвращается таким, каким был в копии дня.
 #[tokio::test(flavor = "multi_thread")]
-async fn restore_drops_the_cached_copy() {
+async fn restore_takes_the_bucket_from_the_daily_copy() {
     let tmp = tempfile::tempdir().unwrap();
-    let s = server(tmp.path(), EVERCACHE);
+    let s = server(tmp.path(), "");
     let row = |u: &str| (u.to_owned(), Some(rec("rutor", u, "Кэш", "Cache", T1)));
-    // Первая запись на диск делает снимок дня: в нём одна раздача.
     let key = put(&s.db, "Кэш", "Cache", vec![row("https://rutor.test/1")]);
-    s.db.save_changes_to_file_now().unwrap();
+    s.db.daily_copy().unwrap();
     put(
         &s.db,
         "Кэш",
         "Cache",
         vec![row("https://rutor.test/1"), row("https://rutor.test/2")],
     );
-    s.db.save_changes_to_file_now().unwrap();
-    assert_eq!(s.db.open_read(&key).unwrap().len(), 2);
-    let (code, body) = get(
-        &s,
-        &format!(
-            "/dev/restorebucket?key={}",
-            ulov_filedb::gourl::query_escape(key.as_bytes())
-        ),
-    )
-    .await;
+    let key_q = ulov_filedb::gourl::query_escape(key.as_bytes());
+    let (code, body) = get(&s, &format!("/dev/restorebucket?key={key_q}")).await;
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["records"], 1);
     assert_eq!(s.db.open_read(&key).unwrap().len(), 1);
+}
+
+/// Бакет, куда переезжает раздача, не читается: ошибка, и раздача остаётся на
+/// прежнем месте.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_move_loses_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = server(tmp.path(), "");
+    let (u, broken) = ("https://rutor.test/1", "https://rutor.test/broken");
+    let moved = rec("rutor", u, "Другое", "Other", T1);
+    let from = put(&s.db, "Своё", "Own", vec![(u.into(), Some(moved))]);
+    let there = rec("rutor", broken, "Другое", "Other", T1);
+    put(&s.db, "Другое", "Other", vec![(broken.into(), Some(there))]);
+    let base = rusqlite::Connection::open(tmp.path().join("Data").join(ulov_filedb::DB_FILE));
+    base.unwrap()
+        .execute("UPDATE releases SET body='broken' WHERE url=?1", [broken])
+        .unwrap();
+    let key = ulov_filedb::gourl::query_escape(from.as_bytes());
+    let to = "migrateName=%D0%94%D1%80%D1%83%D0%B3%D0%BE%D0%B5&migrateOriginalname=Other";
+    for path in [
+        "/dev/fixemptysearchfields".to_owned(),
+        format!("/dev/removebucket?key={key}&{to}"),
+    ] {
+        let (code, body) = get(&s, &path).await;
+        assert_eq!(code, 500, "{path}: {body}");
+        assert!(body["error"].is_string(), "{path}: {body}");
+        assert!(s.db.open_read(&from).unwrap().contains_key(u), "{path}");
+    }
 }

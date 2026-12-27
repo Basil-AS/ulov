@@ -133,7 +133,7 @@ async fn run(sc: &Scenario, dir: &Path) -> Run {
     let (cfg, warnings) = ulov_config::parse(&text);
     assert!(warnings.is_empty(), "{warnings:?}");
     let data = dir.join("Data");
-    let db = Arc::new(Db::new(cfg, &data));
+    let db = Arc::new(Db::open(cfg, &data).unwrap());
     std::fs::create_dir_all(data.join("temp")).unwrap();
     let mut seeded = BTreeMap::new();
     for s in &sc.seed {
@@ -143,10 +143,10 @@ async fn run(sc: &Scenario, dir: &Path) -> Run {
             .iter()
             .map(|(k, v)| (k.clone(), Some(v.clone().into())))
             .collect();
-        db.save_bucket(&key, rows, gotime::parse_rfc3339_strict(&s.at).unwrap());
+        db.save_bucket(&key, rows, gotime::parse_rfc3339_strict(&s.at).unwrap())
+            .unwrap();
         seeded.insert(key.clone(), db.open_read(&key).unwrap());
     }
-    db.save_changes_to_file_now().unwrap();
     if !sc.lastsync.is_empty() {
         std::fs::write(data.join("temp/lastsync.txt"), &sc.lastsync).unwrap();
     }
@@ -276,7 +276,11 @@ async fn sync_cycle_like_go() {
                 got.files, sc.files
             ));
         }
-        let want_master = sc.master.clone().unwrap_or_default();
+        let mut want_master = sc.master.clone().unwrap_or_default();
+        for m in &mut want_master {
+            // Время ключа база хранит с точностью до 100 нс.
+            m.update_time = m.update_time.replace(".123456789Z", ".1234567Z");
+        }
         if got.master != want_master {
             failures.push(format!(
                 "{n}: индекс\n  rust {:?}\n  go   {want_master:?}",
@@ -298,7 +302,7 @@ async fn sync_cycle_like_go() {
 fn seed_db(dir: &Path, config: &str, url: &str) -> Arc<Db> {
     let (cfg, warnings) = ulov_config::parse(&format!("{config}syncapi: \"{url}\"\n"));
     assert!(warnings.is_empty(), "{warnings:?}");
-    let db = Arc::new(Db::new(cfg, dir.join("Data")));
+    let db = Arc::new(Db::open(cfg, dir.join("Data")).unwrap());
     let rec = |tracker: &str, url: &str, sid: i64| -> Arc<Torrent> {
         serde_json::json!({"trackerName": tracker, "url": url, "title": "Матрица / The Matrix (1999)",
             "name": "Матрица", "originalname": "The Matrix", "types": ["movie"], "sid": sid, "pir": 1,
@@ -325,8 +329,8 @@ fn seed_db(dir: &Path, config: &str, url: &str) -> Arc<Db> {
         "матрица:thematrix",
         bucket,
         gotime::parse_rfc3339_strict("2025-01-01T00:00:00Z").unwrap(),
-    );
-    db.save_changes_to_file_now().unwrap();
+    )
+    .unwrap();
     db
 }
 
@@ -573,7 +577,7 @@ fn no_client_without_syncapi() {
         let (cfg, _) = ulov_config::parse(&format!("syncapi: \"{api}\"\n"));
         let tmp = tempfile::tempdir().unwrap();
         assert!(
-            SyncClient::from_config(Arc::new(Db::new(cfg, tmp.path()))).is_none(),
+            SyncClient::from_config(Arc::new(Db::open(cfg, tmp.path()).unwrap())).is_none(),
             "{api:?}"
         );
     }

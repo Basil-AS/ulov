@@ -319,7 +319,7 @@ impl Parser {
             let mut unreadable = None;
             for k in elsewhere.iter().map(|(k, _)| k).chain([&key]) {
                 if !drafts.contains_key(k) {
-                    match self.open_draft(k).await {
+                    match self.ctx.open_draft(k).await {
                         Ok(d) => drop(drafts.insert(k.clone(), d)),
                         Err(e) => unreadable = Some(e),
                     }
@@ -404,26 +404,13 @@ impl Parser {
                 n.updated += 1;
             }
         }
-        let db = self.ctx.db.clone();
-        tokio::task::spawn_blocking(move || {
-            for (key, draft) in drafts {
-                if changed.contains(&key) {
-                    let when = newest_update(&draft);
-                    db.save_draft(&key, draft, when);
-                }
-            }
-        })
-        .await
-        .map_err(|e| CronError::new(e.to_string()))?;
+        let changed = drafts
+            .iter()
+            .filter(|(key, _)| changed.contains(*key))
+            .map(|(key, draft)| (key.clone(), newest_update(draft)))
+            .collect();
+        self.ctx.save_drafts(drafts, changed).await?;
         Ok((n, stop))
-    }
-
-    async fn open_draft(&self, key: &str) -> Result<Draft, CronError> {
-        let (db, key) = (self.ctx.db.clone(), key.to_string());
-        tokio::task::spawn_blocking(move || db.open_draft(&key))
-            .await
-            .map_err(|e| CronError::new(e.to_string()))?
-            .map_err(|e| CronError::new(e.to_string()))
     }
 
     /// Раздача уже записана такой, какая она на сайте.
@@ -432,7 +419,7 @@ impl Parser {
         let text = |t: &Torrent, k: &str| as_string(t.get(k)).into_owned();
         let r = &item.record;
         let key = name_to_hash(&text(r, "name"), &text(r, "originalname"));
-        let Ok(draft) = self.open_draft(&key).await else {
+        let Ok(draft) = self.ctx.open_draft(&key).await else {
             return false;
         };
         draft
@@ -803,10 +790,7 @@ fn pass_is_due(last: Option<&cycle::Cycle>, now: GoTime) -> bool {
 /// Все записи bitru в базе.
 fn known_records(db: &Db) -> Known {
     let mut known = Known::new();
-    for key in db.sorted_master_keys() {
-        let Ok(bucket) = db.open_read_no_cache(&key) else {
-            continue;
-        };
+    for (item, bucket) in db.buckets() {
         for (url, t) in &bucket {
             let Some(t) = t else { continue };
             if as_string(t.get("trackerName")) == TRACKER
@@ -815,7 +799,7 @@ fn known_records(db: &Db) -> Known {
                 known
                     .entry(id)
                     .or_default()
-                    .push((key.clone(), url.clone()));
+                    .push((item.key.clone(), url.clone()));
             }
         }
     }

@@ -109,7 +109,7 @@ async fn env(stub: Stub, user: &str, gate: LoginGate) -> Env {
     cfg.trackers.torrent_by.login.u = user.into();
     cfg.trackers.torrent_by.login.p = "stub-pass".into();
     cfg.trackers.torrent_by.parse_delay = 0;
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), Arc::new(NoFlare));
     let ctx = Arc::new(Ctx::new(cfg, db, fetcher, dir.path()));
     Env {

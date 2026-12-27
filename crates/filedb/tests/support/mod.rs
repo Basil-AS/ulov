@@ -1,47 +1,35 @@
-//! Общее для тестов и примера `dump`: чтение каталога Data в тот же JSON,
-//! что строит `go run . dump` в tools/fdb-golden.
+//! Общее для тестов и примера `dump`.
 #![allow(dead_code)]
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Write};
 use std::path::Path;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde_json::{Map, Value, json};
-use ulov_filedb::{Db, gotime};
+use ulov_filedb::{Db, bucket_path, gotime};
 
-/// Читает каталог Data так же, как jacred-go при запуске; ничего в нём не меняет.
+/// Открывает базу в каталоге Data (старую — переносит) и отдаёт её содержимое.
 pub fn dump(data_dir: &Path) -> Value {
-    let db = Db::new(ulov_config::Config::defaults(), data_dir);
-    if let Err(e) = db.rebuild_indexes() {
-        return json!({ "rebuildError": e.to_string() });
-    }
-    let mut master = Map::new();
-    let mut buckets = Map::new();
-    for (key, ti) in db.master_entries() {
-        master.insert(
-            key.clone(),
-            json!({ "updateTime": gotime::format_rfc3339_nano(ti.update_time), "fileTime": ti.file_time }),
-        );
-        let entry = match db.open_read_no_cache(&key) {
-            Ok(b) => json!({ "bucket": b }),
-            Err(e) if e.is_not_found() => json!({ "error": "notfound" }),
-            Err(e) if e.is_corrupt() => json!({ "error": "corrupt" }),
-            Err(_) => json!({ "error": "other" }),
-        };
-        buckets.insert(key, entry);
-    }
+    let db = Db::open(ulov_config::Config::defaults(), data_dir).unwrap();
+    let keys: Map<String, Value> = db
+        .master_entries()
+        .into_iter()
+        .map(|(key, info)| {
+            let entry = json!({
+                "updateTime": gotime::format_rfc3339_nano(info.update_time),
+                "fileTime": info.file_time,
+                "bucket": db.open_read(&key).unwrap(),
+            });
+            (key, entry)
+        })
+        .collect();
     let ordered: Vec<String> = db
-        .ordered_master_entries()
-        .iter()
+        .entries_after(i64::MIN)
         .map(|e| e.key.to_string())
         .collect();
-    json!({
-        "master": master,
-        "fast": db.fast_db(),
-        "ordered": ordered,
-        "lastUpdate": db.last_update_db(),
-        "buckets": buckets,
-    })
+    json!({"keys": keys, "ordered": ordered, "lastUpdate": db.last_update_db()})
 }
 
 /// Копирует дерево каталогов.
@@ -59,11 +47,15 @@ pub fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Распакованное содержимое gzip-файла.
-pub fn gunzip(path: &Path) -> Vec<u8> {
-    let mut out = Vec::new();
-    flate2::read::MultiGzDecoder::new(fs::File::open(path).unwrap())
-        .read_to_end(&mut out)
-        .unwrap();
-    out
+pub fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(data).unwrap();
+    gz.finish().unwrap()
+}
+
+/// Файл бакета старой базы.
+pub fn old_bucket(data_dir: &Path, levels: i64, key: &str, data: &[u8]) {
+    let path = bucket_path(data_dir, levels, key);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, data).unwrap();
 }

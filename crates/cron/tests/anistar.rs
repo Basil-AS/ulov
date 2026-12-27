@@ -19,6 +19,8 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/broken.rs"]
+mod broken;
 #[path = "support/names.rs"]
 mod names;
 #[path = "support/voices.rs"]
@@ -255,13 +257,12 @@ fn mask_time(v: &str, start: GoTime) -> Value {
 /// Бакеты и индекс, как `anistarDump` генератора: у раздачи без даты
 /// год — «сейчас».
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> (Value, Value) {
-    db.save_changes_to_file_now().unwrap();
     let mut buckets = serde_json::Map::new();
     let mut index = serde_json::Map::new();
     for (key, info) in db.master_entries() {
         let when = gotime::format_rfc3339_nano(info.update_time);
         index.insert(key.clone(), mask_time(&when, start));
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -317,14 +318,14 @@ async fn a_record_saved_by_another_parser_survives() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let root = tempfile::tempdir().unwrap();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     let run = tokio::spawn(async move { reply(&cron, "limit_page=1").await });
     gate.0.notified().await;
     let key = name_to_hash("Name", "Orig");
     let other = json!({"other": {"title": "Name / Orig [1080p]", "trackerName": "anidub"}});
     let other = serde_json::from_value(other).unwrap();
-    db.save_bucket(&key, other, GoTime::now());
+    db.save_bucket(&key, other, GoTime::now()).unwrap();
     gate.1.notify_one();
     assert_eq!(run.await.unwrap()["added"], 1);
     let b = db.open_read(&key).unwrap();
@@ -344,7 +345,7 @@ async fn matches_go_parser() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().to_path_buf();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), &work));
+    let db = Arc::new(Db::open(cfg.clone(), &work).unwrap());
     let cron = setup(cfg.clone(), &db, &work);
     assert!(cron.has_route("anistar", "parse"));
     for op in ["parselatest", "parsealltask", "updatetasksparse"] {
@@ -369,9 +370,9 @@ async fn matches_go_parser() {
         }};
     }
 
-    // Бакет «Каталог / Directory» не читается (на его месте каталог): все
+    // Бакет «Каталог / Directory» не читается: все
     // записи страницы — failed.
-    std::fs::create_dir_all(db.path_db(&name_to_hash("Каталог", "Directory"))).unwrap();
+    broken::add(&db, &name_to_hash("Каталог", "Directory"));
     run!("first", "normal", "");
     run!("repeat", "normal", "limit_page=1");
     // У 502 лишний тип: запись без изменений, но бакет пишется из-за 501
@@ -385,7 +386,7 @@ async fn matches_go_parser() {
         let mut row = b[&url].as_deref().unwrap().clone();
         row.insert(field.into(), value);
         b.insert(url, Some(row.into()));
-        db.save_bucket(&key, b, GoTime::now());
+        db.save_bucket(&key, b, GoTime::now()).unwrap();
     };
     edit(
         "Наруто\u{a0}& друзья",
@@ -461,6 +462,7 @@ async fn matches_go_parser() {
     .unwrap();
     got.insert("requests".into(), requests);
     got.insert("log".into(), json!(lines));
+    broken::remove(&db);
     let (buckets, index) = dump(&db, &host, start);
     got.insert("buckets".into(), buckets);
     got.insert("index".into(), index);
@@ -521,10 +523,10 @@ async fn delays_like_go() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(&format!("http://{addr}"));
     cfg.trackers.anistar.parse_delay = 400;
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     // Бакет /24-d.html не читается: запись — failed, паузы после неё нет.
-    std::fs::create_dir_all(db.path_db(&name_to_hash("/24-d.html", "/24-d.html"))).unwrap();
+    broken::add(&db, &name_to_hash("/24-d.html", "/24-d.html"));
     cron.ctx().record_pauses(log.clone());
     let r = reply(&cron, "limit_page=1").await;
     assert_eq!((&r["added"], &r["failed"]), (&json!(2), &json!(1)), "{r}");
@@ -568,7 +570,7 @@ async fn a_site_in_utf8_is_read_too() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let root = tempfile::tempdir().unwrap();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     assert_eq!(reply(&cron, "limit_page=1").await["added"], 1);
     let keys: Vec<String> = db.master_entries().into_keys().collect();

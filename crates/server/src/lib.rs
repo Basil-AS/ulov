@@ -48,7 +48,7 @@ use ulov_cron::jobs::{self, JobLimits};
 use ulov_fetch::{CfAuto, SessionStore};
 use ulov_filedb::gourl::{self, Values};
 use ulov_filedb::tracks::TracksDb;
-use ulov_filedb::{Db, GoTime};
+use ulov_filedb::{Db, DbError, GoTime};
 
 use crate::cache::SearchCache;
 use crate::runs::{RunStore, TrackerRun};
@@ -567,29 +567,29 @@ impl Server {
             "/admin/backup/restore" => self.blocking(req, backup::restore).await,
             "/dev/findcorrupt" => self.blocking(req, dev::find_corrupt).await,
             "/dev/restorebucket" => self.blocking(req, dev::restore_bucket).await,
-            "/dev/updatesize" => self.blocking(req, dev::update_size).await,
-            "/dev/updatesearchname" => self.blocking(req, dev::update_search_name).await,
-            "/dev/removenullvalues" => self.blocking(req, dev::remove_null_values).await,
+            "/dev/updatesize" => self.rewriting(req, dev::update_size).await,
+            "/dev/updatesearchname" => self.rewriting(req, dev::update_search_name).await,
+            "/dev/removenullvalues" => self.rewriting(req, dev::remove_null_values).await,
             "/dev/findduplicatekeys" => self.blocking(req, dev::find_duplicate_keys).await,
             "/dev/findemptysearchfields" => self.blocking(req, dev::find_empty_search_fields).await,
-            "/dev/resetchecktime" => self.blocking(req, dev::reset_check_time).await,
-            "/dev/updatedetails" => self.blocking(req, dev::update_details).await,
-            "/dev/fixknabennames" => self.blocking(req, dev::fix_knaben_names).await,
-            "/dev/fixbitrunames" => self.blocking(req, dev::fix_bitru_names).await,
-            "/dev/removebucket" => self.blocking(req, dev::remove_bucket).await,
+            "/dev/resetchecktime" => self.rewriting(req, dev::reset_check_time).await,
+            "/dev/updatedetails" => self.rewriting(req, dev::update_details).await,
+            "/dev/fixknabennames" => self.rewriting(req, dev::fix_knaben_names).await,
+            "/dev/fixbitrunames" => self.rewriting(req, dev::fix_bitru_names).await,
+            "/dev/removebucket" => self.rewriting(req, dev::remove_bucket).await,
             "/dev/testfetch" => dev::test_fetch(self, &req).await,
-            "/dev/fixemptysearchfields" => self.blocking(req, dev::fix_empty_search_fields).await,
-            "/dev/migrateanilibertyurls" => self.blocking(req, dev::migrate_aniliberty_urls).await,
+            "/dev/fixemptysearchfields" => self.rewriting(req, dev::fix_empty_search_fields).await,
+            "/dev/migrateanilibertyurls" => self.rewriting(req, dev::migrate_aniliberty_urls).await,
             "/dev/removeduplicateaniliberty" => {
-                self.blocking(req, dev::remove_duplicate_aniliberty).await
+                self.rewriting(req, dev::remove_duplicate_aniliberty).await
             }
             "/dev/fixanimelayerduplicates" => {
-                self.blocking(req, dev::fix_animelayer_duplicates).await
+                self.rewriting(req, dev::fix_animelayer_duplicates).await
             }
-            "/dev/fixkinozalurls" => self.blocking(req, dev::fix_kinozal_urls).await,
-            "/dev/fixselezenurls" => self.blocking(req, dev::fix_selezen_urls).await,
+            "/dev/fixkinozalurls" => self.rewriting(req, dev::fix_kinozal_urls).await,
+            "/dev/fixselezenurls" => self.rewriting(req, dev::fix_selezen_urls).await,
             "/dev/migrateviruseprojecturls" => {
-                self.blocking(req, dev::migrate_viruseproject_urls).await
+                self.rewriting(req, dev::migrate_viruseproject_urls).await
             }
             mux::CRON => self.cron_route(req).await,
             _ => Response::not_found(),
@@ -710,6 +710,18 @@ impl Server {
     ) -> Response {
         req.id = idsearch::resolve(self, &req).await;
         self.blocking(req, f).await
+    }
+
+    /// Обработчик `/dev/*`, который меняет базу.
+    async fn rewriting(
+        self: &Arc<Self>,
+        req: Request,
+        f: fn(&Server, &Request) -> Result<Response, DbError>,
+    ) -> Response {
+        self.blocking(req, move |s, req| {
+            f(s, req).unwrap_or_else(|e| dev::failed(&e))
+        })
+        .await
     }
 
     /// Обработчик с чтением базы — в пуле блокирующих задач. Паника в нём —

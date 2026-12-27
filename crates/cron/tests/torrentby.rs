@@ -189,11 +189,10 @@ async fn run(cron: &Cron, op: &str, query: &str) -> ulov_cron::Reply {
 /// Бакеты базы в виде эталона: адрес сервера — http://HOST, «сейчас» и
 /// «сутки назад» замаскированы, голоса и языки отсортированы.
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> serde_json::Map<String, Value> {
-    db.save_changes_to_file_now().unwrap();
     let day = start.unix_nanos() - 86_400 * 1_000_000_000;
     let mut out = serde_json::Map::new();
     for key in db.master_entries().into_keys() {
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -238,7 +237,7 @@ async fn matches_go_parser() {
     let host = serve_site(site.clone()).await;
     let (_dir, data) = tmp();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     // Сохранённая кука, которую сервер уже не знает: первая же страница
     // гостевая, и сессия восстанавливается посреди обхода.
     let cron = setup(cfg, db.clone(), &data, Some("uid=1; pass=dead"));
@@ -339,7 +338,7 @@ async fn statuses_without_a_crawl() {
     let host = serve_site(site.clone()).await;
     let (_dir, data) = tmp();
     let cfg = config(&host, "stub-user", "stub pass&=");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let cron = setup(cfg, db, &data, None);
 
     let mut cfg = cron.ctx().config().as_ref().clone();
@@ -394,7 +393,7 @@ async fn an_empty_page_does_not_end_the_section() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (_dir, data) = tmp();
     let cfg = config(&host, "", "");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let cron = setup(cfg, db.clone(), &data, None);
     let read = |name: &str| -> Value {
         serde_json::from_slice(&std::fs::read(data.join("temp").join(name)).unwrap()).unwrap()

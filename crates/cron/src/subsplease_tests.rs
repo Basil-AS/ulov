@@ -428,7 +428,7 @@ fn computed_fields_are_left_to_filedb() {
 #[test]
 fn bucket_time_comes_from_the_merged_record() {
     let dir = tempfile::tempdir().unwrap();
-    let db = ulov_filedb::Db::new(ulov_config::Config::defaults(), dir.path());
+    let db = ulov_filedb::Db::open(ulov_config::Config::defaults(), dir.path()).unwrap();
     let update = "2020-02-03T04:05:06Z";
     let row = json!({
         "trackerName": TRACKER,

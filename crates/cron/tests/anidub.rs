@@ -19,6 +19,8 @@ use ulov_filedb::gotime::{self, GoTime};
 use ulov_filedb::gourl::parse_query;
 use ulov_filedb::{Db, name_to_hash};
 
+#[path = "support/broken.rs"]
+mod broken;
 #[path = "support/voices.rs"]
 mod voices;
 
@@ -246,13 +248,12 @@ fn mask_time(v: &str, start: GoTime) -> Value {
 
 /// Бакеты и индекс, как дамп генератора.
 fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> (Value, Value) {
-    db.save_changes_to_file_now().unwrap();
     let mut buckets = serde_json::Map::new();
     let mut index = serde_json::Map::new();
     for (key, info) in db.master_entries() {
         let when = gotime::format_rfc3339_nano(info.update_time);
         index.insert(key.clone(), mask_time(&when, start));
-        let b = db.open_read_no_cache(&key).unwrap();
+        let b = db.open_read(&key).unwrap();
         let raw = serde_json::to_string(&b)
             .unwrap()
             .replace(host, "http://HOST");
@@ -277,20 +278,11 @@ fn dump(db: &Arc<Db>, host: &str, start: GoTime) -> (Value, Value) {
     (Value::Object(buckets), Value::Object(index))
 }
 
-/// Ошибка чтения бакета — только путь бакета: текст разный (Go открывает
-/// каталог и падает на чтении gzip — «filedb: <путь> is not readable as
-/// gzip: read <путь>: is a directory», здесь — на открытии: «open <путь>: Is
-/// a directory (os error 21)»). Текст отказа соединения — от HTTP-клиента,
-/// он не сравнивается.
-fn normalize_errors(v: &mut Value, work: &Path) {
-    if let Some(e) = v["broken"]["error"].as_str() {
-        let e = e.replace(&work.display().to_string(), "WORK");
-        let path = e
-            .split([' ', ':'])
-            .find(|w| w.starts_with("WORK/fdb/"))
-            .unwrap_or_default()
-            .to_string();
-        v["broken"]["error"] = json!(path);
+/// Текст ошибки чтения бакета — от базы, а отказа соединения — от HTTP-клиента:
+/// они не сравниваются.
+fn normalize_errors(v: &mut Value) {
+    if v["broken"].get("error").is_some() {
+        v["broken"]["error"] = json!("<unreadable bucket>");
     }
     if v["refused"].get("error").is_some() {
         v["refused"]["error"] = json!("<connection refused>");
@@ -323,7 +315,7 @@ async fn the_tab_quality_goes_to_the_title() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let root = tempfile::tempdir().unwrap();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     for (pass, dead) in [("added", false), ("updated", false), ("updated", true)] {
         *gone.lock().unwrap() = dead;
@@ -350,7 +342,7 @@ async fn matches_go_parser() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().to_path_buf();
     let cfg = config(&host);
-    let db = Arc::new(Db::new(cfg.clone(), &work));
+    let db = Arc::new(Db::open(cfg.clone(), &work).unwrap());
     let cron = setup(cfg.clone(), &db, &work);
     assert!(cron.has_route("anidub", "parse"));
     for op in ["parselatest", "parsealltask", "updatetasksparse"] {
@@ -392,7 +384,7 @@ async fn matches_go_parser() {
             row.insert((*k).into(), v.clone());
         }
         b.insert(url, Some(row.into()));
-        db.save_bucket(&key, b, GoTime::now());
+        db.save_bucket(&key, b, GoTime::now()).unwrap();
     };
     edit(
         "Год ноль",
@@ -419,9 +411,9 @@ async fn matches_go_parser() {
         &[("types", json!(["anime", "serial", "extra"]))],
     );
     run!("changed", "changed", "parseTo=1");
-    // Бакет «Каталог / Directory» не читается (на его месте каталог):
+    // Бакет «Каталог / Directory» не читается:
     // ошибка, и «Свежая» с той же страницы не записывается.
-    std::fs::create_dir_all(db.path_db(&name_to_hash("Каталог", "Directory"))).unwrap();
+    broken::add(&db, &name_to_hash("Каталог", "Directory"));
     run!("broken", "normal", "parseFrom=5");
 
     // Второй прогон, пока первый ждёт ответа: «work».
@@ -474,6 +466,7 @@ async fn matches_go_parser() {
     .unwrap();
     got.insert("requests".into(), requests);
     got.insert("log".into(), json!(lines));
+    broken::remove(&db);
     let (buckets, index) = dump(&db, &host, start);
     got.insert("buckets".into(), buckets);
     got.insert("index".into(), index);
@@ -486,8 +479,8 @@ async fn matches_go_parser() {
             .replace(&upper, "HTTP://HOST"),
     )
     .unwrap();
-    normalize_errors(&mut got, &work);
-    normalize_errors(&mut want, Path::new("WORK"));
+    normalize_errors(&mut got);
+    normalize_errors(&mut want);
     let (want, got) = (want.as_object().unwrap(), got.as_object().unwrap());
     let keys: std::collections::BTreeSet<&String> = want.keys().chain(got.keys()).collect();
     for key in keys {
@@ -547,7 +540,7 @@ async fn delays_like_go() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(&format!("http://{addr}"));
     cfg.trackers.anidub.parse_delay = 400;
-    let db = Arc::new(Db::new(cfg.clone(), root.path()));
+    let db = Arc::new(Db::open(cfg.clone(), root.path()).unwrap());
     let cron = setup(cfg, &db, root.path());
     cron.ctx().record_pauses(log.clone());
     let r = reply(&cron, "parseFrom=2&parseTo=3").await;

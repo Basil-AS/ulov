@@ -384,13 +384,10 @@ impl Manager {
         let max_attempts = self.db.config().tracks_attempt;
         let ages = Ages::new(now);
         let mut found: Vec<(GoTime, Queued)> = Vec::new();
-        for key in self.db.sorted_master_keys() {
+        for (item, bucket) in self.db.buckets() {
             if *stop.borrow() {
                 break;
             }
-            let Ok(bucket) = self.db.open_read_no_cache(&key) else {
-                continue;
-            };
             for (url, t) in &bucket {
                 let Some(t) = t else { continue };
                 let magnet = as_string(t.get("magnet"));
@@ -404,7 +401,7 @@ impl Manager {
                     continue;
                 }
                 let queued = Queued {
-                    key: key.clone(),
+                    key: item.key.clone(),
                     url: url_id(url),
                     infohash: parse_info_hash(&magnet).ok().and_then(|h| parse_hash(&h)),
                     first: false,
@@ -412,8 +409,8 @@ impl Manager {
                 found.push((torrent_time(t, "updateTime"), queued));
             }
         }
-        // Ключи и адреса идут по порядку, а сортировка устойчива.
-        found.sort_by_key(|(updated, _)| std::cmp::Reverse(*updated));
+        // У бакета адреса идут по порядку, а сортировка устойчива.
+        found.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.key.cmp(&y.key)));
 
         // Записи одной раздачи — подряд, на месте самой новой из них.
         let mut places: HashMap<InfoHash, usize> = HashMap::new();
@@ -440,7 +437,7 @@ impl Manager {
         let mut open: Option<(&Key, Bucket)> = None;
         for queued in torrent {
             if open.as_ref().is_none_or(|(key, _)| **key != queued.key) {
-                let bucket = self.db.open_read_no_cache(&queued.key);
+                let bucket = self.db.open_read(&queued.key);
                 open = Some((&queued.key, bucket.unwrap_or_default()));
             }
             let (_, bucket) = open.as_ref()?;

@@ -1,8 +1,9 @@
 //! Сверка `/dev/*` с jacred-go: `tests/golden/dev.json` построен
 //! `tools/server-golden` (`devgen`). Каталог `tests/golden/dev/seed` с метками
-//! `DAYn` в именах снимков копируется с настоящими датами, затем те же запросы
-//! по тому же порядку; после каждого сверяются код, тело и состояние `Data`:
-//! список файлов `fdb/`, `backup/` и `masterDb*`, содержимое бакетов и индекс.
+//! `DAYn` в именах снимков копируется с настоящими датами и переносится в базу
+//! SQLite, как у пользователя при первом запуске: снимок дня — в её копию за этот
+//! день, нечитаемый бакет — в испорченную запись ([`Seed`]). Затем — те же запросы
+//! по тому же порядку; после каждого сверяются код, тело и содержимое базы.
 //! Маски — как у генератора (описаны в `tools/server-golden/dev.go`).
 //!
 //! Осознанные отличия, которые видны в эталоне:
@@ -13,7 +14,6 @@
 //!   шаг записал заново, эта озвучка добавляется.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -21,10 +21,10 @@ use std::sync::{Arc, LazyLock};
 use axum::http::{HeaderMap, Method, StatusCode};
 use regex::Regex;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 use ulov_filedb::gotime;
 use ulov_filedb::tracks::TracksDb;
-use ulov_filedb::{Db, GoTime};
+use ulov_filedb::{DB_FILE, Db, GoTime};
 use ulov_server::{Request, Server, VersionInfo};
 
 #[derive(Deserialize)]
@@ -38,16 +38,15 @@ struct Golden {
     steps: Vec<Step>,
 }
 
+/// Бакеты — по пути файла, у нас ([`Seed::ours`]) — по ключу.
 #[derive(Deserialize, Clone, PartialEq, Debug)]
 struct State {
-    files: Vec<String>,
     buckets: BTreeMap<String, Value>,
     master: BTreeMap<String, [String; 2]>,
 }
 
 #[derive(Deserialize, Default)]
 struct Delta {
-    files: Option<Vec<String>>,
     #[serde(default)]
     buckets: BTreeMap<String, Value>,
     master: Option<BTreeMap<String, [String; 2]>>,
@@ -104,12 +103,6 @@ fn copy_seed(src: &Path, dst: &Path) {
     }
 }
 
-static CORRUPT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"filedb: (DATA\S*) (?:is not readable as gzip|holds invalid JSON): (?:[^"\\]|\\.)*"#,
-    )
-    .unwrap()
-});
 static CONN_ERR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""stdClient":\{"error":"(?:[^"\\]|\\.)+"\}"#).unwrap());
 static PREVIEW: LazyLock<Regex> =
@@ -118,7 +111,6 @@ static PREVIEW: LazyLock<Regex> =
 fn mask_body(body: &str, data: &Path, fake: &str) -> String {
     let body = body.replace(&data.display().to_string(), "DATA");
     let body = untokens(&body.replace(fake, "FAKE"));
-    let body = CORRUPT.replace_all(&body, "filedb: $1 CORRUPT");
     let body = CONN_ERR.replace_all(&body, r#""stdClient":{"error":"ERR"}"#);
     PREVIEW
         .replace_all(&body, r#""cookiePreview":"PREVIEW""#)
@@ -157,76 +149,189 @@ fn mask_value(v: &mut Value) {
     }
 }
 
-fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    flate2::read::GzDecoder::new(b).read_to_end(&mut out).ok()?;
-    Some(out)
+const UNREADABLE: &str = "UNREADABLE";
+
+/// Каталог `Data` эталона, перенесённый в SQLite.
+struct Seed {
+    /// Файл бакета у Go — его ключ.
+    keys: BTreeMap<String, String>,
+    data: PathBuf,
 }
 
-fn dump(data: &Path) -> State {
-    fn walk(dir: &Path, rel: &str, st: &mut State) {
-        let mut ents: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap())
+impl Seed {
+    fn new(g: &Golden, data: &Path) -> Seed {
+        let masters = g
+            .steps
+            .iter()
+            .filter_map(|s| s.delta.as_ref()?.master.as_ref());
+        let keys: BTreeMap<String, String> = masters
+            .chain([&g.initial.master])
+            .flat_map(|m| m.keys().map(String::as_str))
+            .chain(["nothing:here"])
+            .map(|key| (go_path(key), key.to_owned()))
             .collect();
-        ents.sort_by_key(|e| e.file_name());
-        if ents.is_empty() && !rel.is_empty() {
-            st.files.push(untokens(&format!("{rel}/")));
-        }
-        for e in ents {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let r = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-            let top = r.split('/').next().unwrap();
-            if !(top == "fdb" || top == "backup" || top.starts_with("masterDb")) {
-                continue;
-            }
-            if e.file_type().unwrap().is_dir() {
-                walk(&e.path(), &r, st);
-                continue;
-            }
-            st.files.push(untokens(&r));
-            if r.starts_with("fdb/") && !r.ends_with(".corrupt") {
-                let raw = std::fs::read(e.path()).unwrap();
-                let v = gunzip(&raw)
-                    .and_then(|b| {
-                        serde_json::Deserializer::from_slice(&b)
-                            .into_iter()
-                            .next()?
-                            .ok()
-                    })
-                    .map(|mut v: Value| {
-                        mask_value(&mut v);
-                        v
-                    })
-                    .unwrap_or_else(|| Value::String("UNREADABLE".into()));
-                st.buckets.insert(r, v);
-            }
-        }
-    }
-    let mut st = State {
-        files: Vec::new(),
-        buckets: BTreeMap::new(),
-        master: BTreeMap::new(),
-    };
-    walk(data, "", &mut st);
-    st.files.sort();
-    let raw = gunzip(&std::fs::read(data.join("masterDb.bz")).unwrap()).unwrap();
-    let master: Map<String, Value> = serde_json::from_slice(&raw).unwrap();
-    for (k, v) in master {
-        let ut = v["updateTime"].as_str().unwrap();
-        let (t, off) = gotime::parse_rfc3339_zoned(ut).unwrap();
-        let entry = if let Some(m) = mask_time(t, off) {
-            [m.to_owned(), m.to_owned()]
-        } else {
-            [gotime::format_rfc3339_nano(t), v["fileTime"].to_string()]
+        let seed = Seed {
+            keys,
+            data: data.into(),
         };
-        st.master.insert(k, entry);
+        let old = tempfile::tempdir().unwrap();
+        copy_seed(&golden().join("dev/seed"), old.path());
+        copy_seed(&old.path().join("tracks"), &data.join("tracks"));
+        let index = old.path().join("masterDb.bz");
+        // Нечитаемые бакеты перенос пропускает: их место занимают испорченные
+        // записи. Каталог на месте бакета — запись, тело которой не BLOB.
+        std::fs::rename(old.path().join("fdb"), data.join("fdb")).unwrap();
+        std::fs::copy(&index, data.join("masterDb.bz")).unwrap();
+        import(data);
+        for key in seed.unreadable(&g.initial.buckets) {
+            let when = g.initial.master[&key][1].parse().unwrap();
+            damage(&data.join(DB_FILE), &key, when, "x'00'");
+        }
+        let when = g.initial.master[DIRECTORY][1].parse().unwrap();
+        damage(&data.join(DB_FILE), DIRECTORY, when, "'broken'");
+
+        std::fs::create_dir(data.join("backup")).unwrap();
+        for day in [1, 2, 5].map(date) {
+            let one = tempfile::tempdir().unwrap();
+            let snapshot = old.path().join(format!("backup/fdb-{day}"));
+            std::fs::rename(snapshot, one.path().join("fdb")).unwrap();
+            std::fs::copy(&index, one.path().join("masterDb.bz")).unwrap();
+            import(one.path());
+            let copy = data.join(format!("backup/ulov-{day}.db"));
+            std::fs::copy(one.path().join(DB_FILE), &copy).unwrap();
+            if day == date(2) {
+                damage(&copy, "порчаc2:brokenc2", 1, "x'00'");
+            }
+        }
+        seed
     }
-    st
+
+    fn unreadable(&self, buckets: &BTreeMap<String, Value>) -> Vec<String> {
+        let paths = buckets.iter().filter(|(_, v)| *v == UNREADABLE);
+        paths.map(|(path, _)| self.keys[path].clone()).collect()
+    }
+
+    /// Состояние базы Go — нашими глазами: ключа без раздач нет, а бакет, на
+    /// месте которого каталог, есть.
+    fn ours(&self, go: &State) -> State {
+        let mut buckets: BTreeMap<String, Value> = go
+            .buckets
+            .iter()
+            .filter(|(_, v)| v.as_object().is_none_or(|b| !b.is_empty()))
+            .map(|(path, v)| (self.keys[path].clone(), v.clone()))
+            .collect();
+        buckets.insert(DIRECTORY.into(), UNREADABLE.into());
+        let master = go.master.iter().filter(|(k, _)| buckets.contains_key(*k));
+        State {
+            master: master.map(|(k, v)| (k.clone(), v.clone())).collect(),
+            buckets,
+        }
+    }
+
+    fn sql(&self, sql: &str, arg: &str) {
+        let base = rusqlite::Connection::open(self.data.join(DB_FILE)).unwrap();
+        assert_eq!(base.execute(sql, [arg]).unwrap(), 1, "{arg}");
+    }
+
+    /// Бакет с раздачей `url` снова не читается.
+    fn spoil(&self, url: &str) {
+        self.sql("UPDATE releases SET body='broken' WHERE url=?1", url);
+    }
+
+    fn forget(&self, key: &str) {
+        self.sql(
+            "DELETE FROM releases WHERE id >> 20 = (SELECT id FROM names WHERE key=?1)",
+            key,
+        );
+        self.sql("DELETE FROM names WHERE key=?1", key);
+    }
+
+    fn dump(&self, db: &Db) -> State {
+        let unreadable = db.unreadable_keys();
+        let mut st = State {
+            buckets: BTreeMap::new(),
+            master: BTreeMap::new(),
+        };
+        for (key, info) in db.master_entries() {
+            let bucket = if unreadable.iter().any(|k| **k == *key) {
+                UNREADABLE.into()
+            } else {
+                let mut bucket = serde_json::to_value(db.open_read(&key).unwrap()).unwrap();
+                mask_value(&mut bucket);
+                bucket
+            };
+            let entry = match mask_time(info.update_time, 0) {
+                Some(m) => [m.to_owned(), m.to_owned()],
+                None => [
+                    gotime::format_rfc3339_nano(info.update_time),
+                    info.file_time.to_string(),
+                ],
+            };
+            st.buckets.insert(key.clone(), bucket);
+            st.master.insert(key, entry);
+        }
+        st
+    }
+
+    /// Ответ о порче — в общем виде: пути (у Go — файл бакета, у нас — копия
+    /// базы) и тексты ошибок чтения свои. Снимков, где бакета не было, здесь нет.
+    fn mask_damage(&self, v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                if let Some(path) = m.remove("path")
+                    && let Some(copy) = path.as_str().unwrap().strip_prefix("DATA/backup/ulov-")
+                {
+                    assert_eq!(copy, format!("{}.db", m["date"].as_str().unwrap()));
+                }
+                if let Some(Value::String(e)) = m.get_mut("error")
+                    && (e.starts_with("filedb: DATA/") || e.starts_with("database: "))
+                {
+                    *e = UNREADABLE.into();
+                }
+                if let Some(Value::Array(all)) = m.get_mut("snapshots") {
+                    all.retain(|s| {
+                        let error = s["error"].as_str().unwrap_or_default();
+                        !error.ends_with("no such file or directory")
+                    });
+                }
+                m.values_mut().for_each(|v| self.mask_damage(v));
+            }
+            Value::Array(a) => a.iter_mut().for_each(|v| self.mask_damage(v)),
+            _ => {}
+        }
+    }
+}
+
+/// Ключ, на месте бакета которого у Go — каталог.
+const DIRECTORY: &str = "порчаdir:brokendir";
+
+fn go_path(key: &str) -> String {
+    let path = ulov_filedb::bucket_path(Path::new(""), 2, key);
+    path.to_str().unwrap().to_owned()
+}
+
+/// Перенос старой базы; прежние файлы больше не нужны.
+fn import(data: &Path) {
+    let db = Db::open(ulov_config::Config::defaults(), data).unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    std::fs::remove_dir_all(data.join("fdb")).unwrap();
+    std::fs::remove_file(data.join("masterDb.bz")).unwrap();
+}
+
+/// Ключ, единственная запись которого не читается.
+fn damage(file: &Path, key: &str, updated: i64, body: &str) {
+    let base = rusqlite::Connection::open(file).unwrap();
+    base.execute(
+        "INSERT INTO names(key, updated) VALUES(?1, ?2)",
+        rusqlite::params![key, updated],
+    )
+    .unwrap();
+    let sql = format!(
+        "INSERT INTO releases(id, tracker, created, url, body)
+         VALUES(last_insert_rowid() << 20, 1, 0, 'broken', {body})"
+    );
+    base.execute(&sql, []).unwrap();
 }
 
 /// Название knaben с повтором хвоста « | трекер» (так его пишет Go) — без повтора.
@@ -362,17 +467,12 @@ async fn dev_answers_like_go() {
     let g = load();
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("Data");
-    copy_seed(&golden().join("dev/seed"), &data);
-    // Пустых каталогов (каталог на месте бакета, каталог без файла) git не
-    // хранит: они есть только в списке файлов эталона.
-    for dir in g.initial.files.iter().filter_map(|f| f.strip_suffix('/')) {
-        std::fs::create_dir_all(data.join(tokens(dir))).unwrap();
-    }
+    std::fs::create_dir(&data).unwrap();
+    let seed = Seed::new(&g, &data);
     let fake = fake_site(g.fake_body.clone()).await;
     let (cfg, warnings) = ulov_config::parse(&g.config.replace("FAKE", &fake));
     assert!(warnings.is_empty(), "{warnings:?}");
-    let db = Arc::new(Db::new(cfg.clone(), &data));
-    db.rebuild_indexes().unwrap();
+    let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
     let tracks = Arc::new(TracksDb::new(&data));
     tracks.load().unwrap();
     // Как main: дорожки нужны и `save_bucket`.
@@ -385,16 +485,10 @@ async fn dev_answers_like_go() {
     };
     let s = Server::new(cfg, db.clone(), tracks, version);
     s.set_work_dir(tmp.path());
-    let bucket_path = |key: &str| {
-        let path = db.path_db(key);
-        let path = path.strip_prefix(&data).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
-
     let mut kept = Kept::default();
     let mut kept_keys = Vec::new();
     let mut expected = g.initial.clone();
-    assert_eq!(dump(&data), expected, "начальное состояние");
+    assert_eq!(seed.dump(&db), seed.ours(&expected), "начальное состояние");
     let mut failures = Vec::new();
     let mut aniliberty = 0;
     for step in &g.steps {
@@ -412,6 +506,40 @@ async fn dev_answers_like_go() {
         let resp = s.handle(req).await;
         let body = mask_body(&String::from_utf8_lossy(&resp.body), &data, &fake);
         let mut want_body = step.body.clone();
+        if want_body.contains("totalFdbKeys") {
+            // Ключей без раздач у нас нет.
+            let total = |n: usize| format!("\"totalFdbKeys\":{n},");
+            let (go, ours) = (total(expected.master.len()), seed.ours(&expected).master);
+            assert!(want_body.contains(&go), "{want_body}");
+            want_body = want_body.replace(&go, &total(ours.len()));
+        }
+        let mut body = body;
+        if step.name == "restorebucket all" {
+            // У Go на месте бакета каталог, и копия на его место не встаёт.
+            let go = r#""restored":false,"error":"rename DATA/"#;
+            assert!(want_body.contains(go), "{want_body}");
+            let mut want: Value = serde_json::from_str(&want_body).unwrap();
+            let last = want["results"].as_array_mut().unwrap().last_mut().unwrap();
+            *last =
+                json!({"key": DIRECTORY, "restored": true, "restoredFrom": "DAY1", "records": 1});
+            (want["restored"], want["failed"]) = (json!(3), json!(2));
+            want_body = want.to_string();
+            let rows = db.open_read(DIRECTORY).unwrap();
+            assert_eq!(rows.len(), 1);
+            seed.spoil(rows.keys().next().unwrap());
+        }
+        if ["corrupt", "restore", "removebucket directory"]
+            .iter()
+            .any(|s| step.name.contains(s))
+        {
+            (body, want_body) = {
+                let mut both =
+                    [&body, &want_body].map(|b| -> Value { serde_json::from_str(b).unwrap() });
+                both.iter_mut().for_each(|v| seed.mask_damage(v));
+                let [body, want] = both.map(|v| v.to_string());
+                (body, want)
+            };
+        }
         if resp.status != step.status {
             failures.push(format!(
                 "{}: код {} вместо {}\n  {body}",
@@ -420,7 +548,7 @@ async fn dev_answers_like_go() {
         }
         if step.unordered || step.unstable {
             let parse = |b: &str| -> Value { serde_json::from_str(b).unwrap_or(Value::Null) };
-            let (mut got, mut want) = (parse(&body), parse(&step.body));
+            let (mut got, mut want) = (parse(&body), parse(&want_body));
             if step.unstable {
                 sample_lengths(&mut got);
                 sample_lengths(&mut want);
@@ -435,9 +563,6 @@ async fn dev_answers_like_go() {
             }
         }
         if let Some(d) = &step.delta {
-            if let Some(f) = &d.files {
-                expected.files.clone_from(f);
-            }
             for (p, v) in &d.buckets {
                 if v == "REMOVED" {
                     expected.buckets.remove(p);
@@ -470,7 +595,7 @@ async fn dev_answers_like_go() {
             let before = std::mem::replace(&mut expected.master, m.clone());
             if step.name == "updatedetails" {
                 for (key, time) in &mut expected.master {
-                    let path = bucket_path(key);
+                    let path = go_path(key);
                     if let Some(b) = expected.buckets.get(&path)
                         && kept.whole(&path, b)
                     {
@@ -488,23 +613,18 @@ async fn dev_answers_like_go() {
                     .insert(key.clone(), ["NOW".into(), "NOW".into()]);
             }
         }
-        let got = dump(&data);
+        if step.name == "migrateanilibertyurls" {
+            // Go отложил испорченные файлы в сторону. Здесь такая запись остаётся,
+            // пока её не заменит трекер: дальше сверка идёт без них.
+            for key in ["x&y:<z>", "порчаc2:brokenc2"] {
+                assert!(db.unreadable_keys().iter().any(|k| **k == *key));
+                seed.forget(key);
+            }
+        }
+        let expected = seed.ours(&expected);
+        let got = seed.dump(&db);
         if got != expected {
             let mut diff = Vec::new();
-            if got.files != expected.files {
-                diff.push(format!(
-                    "  файлы: лишние {:?}, нет {:?}",
-                    got.files
-                        .iter()
-                        .filter(|f| !expected.files.contains(f))
-                        .collect::<Vec<_>>(),
-                    expected
-                        .files
-                        .iter()
-                        .filter(|f| !got.files.contains(f))
-                        .collect::<Vec<_>>()
-                ));
-            }
             for (k, v) in &expected.master {
                 if got.master.get(k) != Some(v) {
                     diff.push(format!(
@@ -536,8 +656,8 @@ async fn dev_answers_like_go() {
                 diff.push(format!("  бакет {p}: лишний"));
             }
             failures.push(format!("{}: состояние\n{}", step.name, diff.join("\n")));
-            // Дальше сверяется с тем, что есть: одна ошибка не тянет за собой все.
-            expected = got;
+            // Дальше сверять нечего: одна ошибка тянет за собой все.
+            break;
         }
     }
     assert!(aniliberty > 0, "в эталоне нет раздач aniliberty");

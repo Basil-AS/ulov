@@ -25,8 +25,7 @@ async fn main() {
         std::process::exit(2);
     };
     let cfg = ulov_config::Config::defaults();
-    let db = Arc::new(Db::new(cfg.clone(), data));
-    db.rebuild_indexes().expect("rebuild_indexes");
+    let db = Arc::new(Db::open(cfg.clone(), data).unwrap());
     let tracks = Arc::new(TracksDb::new(data));
     tracks.load().expect("tracks");
     let version = VersionInfo {

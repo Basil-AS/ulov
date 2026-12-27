@@ -539,7 +539,7 @@ fn parser(host: &str, user: &str, cookie: &str) -> (tempfile::TempDir, Parser) {
     ts.cookie = cookie.into();
     ts.login.u = user.into();
     ts.login.p = "p&w ё".into();
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), Arc::new(NoFlare));
     let ctx = Arc::new(Ctx::new(cfg, db, fetcher, dir.path()));
     (dir, Parser::new(ctx))

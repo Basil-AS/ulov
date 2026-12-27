@@ -14,7 +14,6 @@ fn the_process_has_no_huge_pages() {
         .unwrap();
     assert!(made.success());
     let mut child = Command::new(env!("CARGO_BIN_EXE_ulov"))
-        .arg("maintain")
         .current_dir(dir.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -245,7 +245,7 @@ async fn env(stub: Stub, o: Opts) -> Env {
     t.login.u = o.user.into();
     t.login.p = "stub pass&=".into();
     t.parse_delay = 0;
-    let db = Arc::new(Db::new(cfg.clone(), dir.path()));
+    let db = Arc::new(Db::open(cfg.clone(), dir.path()).unwrap());
     let flare = Arc::new(o.flare);
     let fetcher = Fetcher::new(cfg.clone(), dir.path(), flare.clone());
     let ctx = Arc::new(Ctx::new(cfg, db, fetcher, dir.path()));
