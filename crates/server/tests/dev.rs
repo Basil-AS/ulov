@@ -23,7 +23,6 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ulov_filedb::gotime;
-use ulov_filedb::tracks::TracksDb;
 use ulov_filedb::{DB_FILE, Db, GoTime};
 use ulov_server::{Request, Server, VersionInfo};
 
@@ -473,17 +472,13 @@ async fn dev_answers_like_go() {
     let (cfg, warnings) = ulov_config::parse(&g.config.replace("FAKE", &fake));
     assert!(warnings.is_empty(), "{warnings:?}");
     let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
-    let tracks = Arc::new(TracksDb::new(&data));
-    tracks.load().unwrap();
-    // Как main: дорожки нужны и `save_bucket`.
-    db.set_tracks(tracks.clone());
     let version = VersionInfo {
         version: "dev".into(),
         git_sha: "unknown".into(),
         git_branch: "unknown".into(),
         build_date: String::new(),
     };
-    let s = Server::new(cfg, db.clone(), tracks, version);
+    let s = Server::new(cfg, db.clone(), version);
     s.set_work_dir(tmp.path());
     let mut kept = Kept::default();
     let mut kept_keys = Vec::new();

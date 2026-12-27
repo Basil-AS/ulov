@@ -219,7 +219,7 @@ pub fn torrents(s: &Server, req: &Request) -> Response {
 /// `normalizeSyncTorrent(enrichTorrentWithTracks(cloneMap(t)))`.
 fn sync_torrent(s: &Server, t: Arc<Torrent>) -> Torrent {
     let mut t = Arc::unwrap_or_clone(t);
-    enrich_with_tracks(&mut t, &s.tracks);
+    enrich_with_tracks(&mut t, &s.db);
     if let Some(v) = t.get("languages") {
         let mut langs = to_string_slice_any(Some(v)).unwrap_or_default();
         langs.sort();

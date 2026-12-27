@@ -14,7 +14,6 @@ use socket2::{Domain, Socket, Type};
 use tokio::net::TcpListener;
 use ulov_cron::Cron;
 use ulov_fetch::{Fetcher, FlareProcess};
-use ulov_filedb::tracks::TracksDb;
 use ulov_filedb::{Db, DbError};
 use ulov_server::{Server, VersionInfo};
 
@@ -110,7 +109,7 @@ async fn run() -> Result<(), String> {
         tracing::info!("config: {CONFIG_PATH} not found — wrote default config");
     }
     let cfg = loaded.config;
-    for dir in ["temp", "log", "tracks", "cookie"] {
+    for dir in ["temp", "log", "cookie"] {
         let _ = std::fs::create_dir_all(Path::new(DATA_DIR).join(dir));
     }
 
@@ -134,15 +133,7 @@ async fn run() -> Result<(), String> {
     })?;
     let db = Arc::new(db);
 
-    let tracks = Arc::new(TracksDb::new(DATA_DIR));
-    match tracks.load() {
-        Ok(n) => tracing::info!("tracks loaded: {n}"),
-        Err(e) => tracing::warn!("tracks load error: {e}"),
-    }
-
-    db.set_tracks(tracks.clone());
-
-    let server = Server::new(cfg.clone(), db.clone(), tracks.clone(), version());
+    let server = Server::new(cfg.clone(), db.clone(), version());
     // Как в Go: каталог `wwwroot` рядом с процессом главнее встроенных файлов.
     if Path::new("wwwroot").is_dir() {
         server.set_wwwroot("wwwroot");
@@ -172,7 +163,6 @@ async fn run() -> Result<(), String> {
     // Дорожки раздач: работает, пока в живом конфиге `tracks: true`.
     let analysis = tokio::spawn(ulov_tracks::service::run(
         db.clone(),
-        tracks,
         DATA_DIR.into(),
         stop_rx.clone(),
     ));

@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use ulov_config::UnixMode;
@@ -28,34 +28,6 @@ pub(crate) fn sync(path: &Path) -> io::Result<()> {
     File::options().write(true).open(path)?.sync_all()
 }
 
-/// Заменяет файл атомарно: пишет `<path><suffix>`, делает fsync и переименовывает
-/// поверх `path`. При любой ошибке временный файл удаляется, а старый остаётся
-/// целым. Без fsync переименование может попасть на диск раньше данных, и после
-/// отключения питания на месте файла окажется пустой.
-pub(crate) fn write_atomic(
-    path: &Path,
-    suffix: &str,
-    fill: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        create_dir_all(dir)?;
-    }
-    let tmp = with_suffix(path, suffix);
-    let result = (|| {
-        let file = File::create(&tmp)?;
-        let mut w = BufWriter::new(&file);
-        fill(&mut w)?;
-        w.flush()?;
-        drop(w);
-        file.sync_all()
-    })()
-    .and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
 /// Все файлы под `root` в лексическом порядке. Символические ссылки не раскрываются:
 /// ссылка на каталог считается файлом. Недоступное пропускается.
 pub(crate) fn walk_files(root: &Path, visit: &mut dyn FnMut(&Path)) {
@@ -70,46 +42,5 @@ pub(crate) fn walk_files(root: &Path, visit: &mut dyn FnMut(&Path)) {
     entries.sort();
     for entry in entries {
         walk_files(&entry, visit);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Порт `TestAFailedWriteLeavesThePreviousBucketIntact`: запись, упавшая на
-    /// середине, не трогает прежний файл и убирает временный.
-    #[test]
-    fn a_failed_write_leaves_the_previous_file_intact() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("ab").join("bucket");
-        write_atomic(&path, ".tmp", |w| w.write_all(b"good")).unwrap();
-        let err = write_atomic(&path, ".tmp", |w| {
-            w.write_all(b"half of the new con")?;
-            Err(io::Error::other("encoder failed"))
-        });
-        assert!(err.is_err());
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            b"good",
-            "прежнее содержимое потеряно"
-        );
-        assert!(
-            !with_suffix(&path, ".tmp").exists(),
-            "временный файл не убран"
-        );
-    }
-
-    /// Запись заменяет файл, а не пишет в него: у нового содержимого другой inode.
-    #[cfg(unix)]
-    #[test]
-    fn write_replaces_the_inode() {
-        use std::os::unix::fs::MetadataExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("f");
-        write_atomic(&path, ".tmp", |w| w.write_all(b"1")).unwrap();
-        let before = fs::metadata(&path).unwrap().ino();
-        write_atomic(&path, ".tmp", |w| w.write_all(b"2")).unwrap();
-        assert_ne!(fs::metadata(&path).unwrap().ino(), before);
     }
 }

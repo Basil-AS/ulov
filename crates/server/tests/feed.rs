@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, Method};
 use serde_json::{Value, json};
-use ulov_filedb::tracks::TracksDb;
 use ulov_filedb::{Bucket, Db, gotime, md5_hex, name_to_hash};
 use ulov_server::{Request, Server, VersionInfo};
 
@@ -22,7 +21,7 @@ fn server(dir: &Path, yaml: &str) -> Arc<Server> {
         git_branch: "t".into(),
         build_date: "t".into(),
     };
-    Server::new(cfg, db, Arc::new(TracksDb::new(dir)), version)
+    Server::new(cfg, db, version)
 }
 
 /// Раздача в своём бакете: `id`, трекер, типы, минута обновления, поправки полей.

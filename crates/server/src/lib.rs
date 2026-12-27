@@ -47,7 +47,6 @@ use ulov_cron::Cron;
 use ulov_cron::jobs::{self, JobLimits};
 use ulov_fetch::{CfAuto, SessionStore};
 use ulov_filedb::gourl::{self, Values};
-use ulov_filedb::tracks::TracksDb;
 use ulov_filedb::{Db, DbError, GoTime};
 
 use crate::cache::SearchCache;
@@ -79,7 +78,6 @@ type JobLimitsFn = dyn Fn(&str) -> JobLimits + Send + Sync;
 pub struct Server {
     config: RwLock<Arc<Config>>,
     pub db: Arc<Db>,
-    pub tracks: Arc<TracksDb>,
     pub version: VersionInfo,
     cache: SearchCache,
     kp: kpimdb::Resolver,
@@ -278,17 +276,11 @@ impl Response {
 }
 
 impl Server {
-    pub fn new(
-        config: Config,
-        db: Arc<Db>,
-        tracks: Arc<TracksDb>,
-        version: VersionInfo,
-    ) -> Arc<Server> {
+    pub fn new(config: Config, db: Arc<Db>, version: VersionInfo) -> Arc<Server> {
         let runs = RunStore::new(db.data_dir());
         Arc::new(Server {
             config: RwLock::new(Arc::new(config)),
             db,
-            tracks,
             version,
             cache: SearchCache::new(Duration::from_secs(5 * 60), 10_000, 64 << 20),
             kp: kpimdb::Resolver::new(),

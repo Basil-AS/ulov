@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use serde_json::{Value, json};
-use ulov_filedb::tracks::TracksDb;
 use ulov_filedb::{Bucket, Db, GoTime, Torrent, md5_hex, name_to_hash};
 use ulov_server::{Request, Response, Server, VersionInfo};
 
@@ -59,14 +58,13 @@ async fn start(dir: &Path, yaml: &str) -> (Arc<Server>, Arc<Api>) {
     let (cfg, warnings) = ulov_config::parse(yaml);
     assert!(warnings.is_empty(), "{warnings:?}");
     let db = Arc::new(Db::open(cfg.clone(), dir).unwrap());
-    let tracks = Arc::new(TracksDb::new(dir));
     let version = VersionInfo {
         version: "t".into(),
         git_sha: "t".into(),
         git_branch: "t".into(),
         build_date: "t".into(),
     };
-    let s = Server::new(cfg, db, tracks, version);
+    let s = Server::new(cfg, db, version);
     s.set_title_api(format!("http://{addr}"));
     (s, api)
 }

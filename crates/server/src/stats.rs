@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use ulov_filedb::Torrent;
 use ulov_filedb::gostr::{equal_fold, to_lower};
 use ulov_filedb::gotime::{self, GoTime, ZERO};
-use ulov_filedb::tracks::the_bad;
+use ulov_filedb::tracks::{info_hash_from_magnet, the_bad};
 
 use crate::fields::{filedb_time, s_int, s_str, to_string_slice_any};
 use crate::gojson::write_string;
@@ -352,7 +352,7 @@ pub fn generate_stats_file(s: &Server) {
                 if s_int(t.get("ffprobe_tryingdata")) >= 3 {
                     st.skip += 1;
                 } else if t.get("ffprobe").is_some_and(|v| !v.is_null())
-                    || s.tracks.get_by_magnet(&magnet, Some(&types)).is_some()
+                    || info_hash_from_magnet(&magnet).is_some_and(|hash| s.db.has_tracks(&hash))
                 {
                     st.confirm += 1;
                 } else {

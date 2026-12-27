@@ -752,7 +752,6 @@ mod tests {
         use crate::{Request, Server, VersionInfo};
         use axum::http::{HeaderMap, Method};
         use ulov_filedb::Db;
-        use ulov_filedb::tracks::TracksDb;
 
         let g: Golden = serde_json::from_slice(
             &std::fs::read(concat!(
@@ -789,7 +788,6 @@ mod tests {
         let server = Server::new(
             cfg,
             db,
-            Arc::new(TracksDb::new(&data)),
             VersionInfo {
                 version: "t".into(),
                 git_sha: "t".into(),

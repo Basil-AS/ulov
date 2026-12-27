@@ -158,7 +158,7 @@ fn build_results(s: &Server, items: Vec<Torrent>, rqnum: bool) -> Vec<Value> {
     items
         .into_iter()
         .map(|mut t| {
-            enrich_with_tracks(&mut t, &s.tracks);
+            enrich_with_tracks(&mut t, &s.db);
             let (category, desc) = categories(&t);
             let mut r = Map::new();
             r.insert("Tracker".into(), raw(&t, "trackerName"));

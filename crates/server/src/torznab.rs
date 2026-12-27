@@ -519,7 +519,7 @@ fn item_xml(s: &Server, mut t: Torrent, style: &ItemStyle) -> String {
         enrich,
         ..
     } = *style;
-    enrich_with_tracks(&mut t, &s.tracks);
+    enrich_with_tracks(&mut t, &s.db);
     let (title, display) = display_title(&t, enrich);
     let magnet = s_str(t.get("magnet")).to_string();
     let details = normalize_detail_url(t.get("url"));

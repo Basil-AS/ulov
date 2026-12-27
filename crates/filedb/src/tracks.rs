@@ -1,20 +1,17 @@
-//! Сведения о дорожках в `Data/tracks` — `DB` из пакета `tracks` jacred-go
-//! (`Load`, `GetByMagnet`, `Put`, `Languages`). Сам анализ (очередь, ffprobe по
+//! Дорожки раздач — `DB` из пакета `tracks` jacred-go (`GetByMagnet`, `Put`,
+//! `Languages`). Лежат в базе, таблица `tracks`; у прежних версий — файлами
+//! `Data/tracks`, их переносит `import/tracks.rs`. Сам анализ (очередь, ffprobe по
 //! раздаче) — крейт `ulov-tracks`.
-//!
-//! Файл `Data/tracks/<2>/<1>/<37>` — JSON `{"streams": [...]}`, имя пути —
-//! infohash раздачи в нижнем регистре.
 
-use std::collections::{BTreeSet, HashSet};
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::collections::BTreeSet;
+use std::fmt;
 
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{fsutil, go_decode_struct, gojson, lock, read, write};
+use crate::db::{Db, or_empty};
+use crate::store::DbError;
+use crate::{go_decode_struct, gojson};
 
 /// Дорожка — поля `FFStream` из jacred-go. `Serialize` пишет то же, что
 /// `json.Marshal` этой структуры: поля по порядку, пустые необязательные
@@ -95,8 +92,8 @@ go_decode_struct!(FfProbeModel, "an ffprobe result", {
     "streams" => streams,
 });
 
-/// `json.Unmarshal` в `FFProbeModel`: дорожки из вывода ffprobe или файла
-/// `Data/tracks`. Дорожек может и не быть — это не ошибка.
+/// `json.Unmarshal` в `FFProbeModel`: дорожки из вывода ffprobe, из базы
+/// или файла `Data/tracks` прежних версий. Дорожек может и не быть — это не ошибка.
 pub fn parse_model(body: &[u8]) -> Result<Vec<FfStream>, String> {
     gojson::unmarshal::<FfProbeModel>(body)
         .map(|m| m.streams)
@@ -104,7 +101,7 @@ pub fn parse_model(body: &[u8]) -> Result<Vec<FfStream>, String> {
 }
 
 /// `json.Marshal(FFProbeModel{Streams: streams})`.
-fn marshal_model(streams: &[FfStream]) -> String {
+pub(crate) fn marshal_model(streams: &[FfStream]) -> String {
     #[derive(Serialize)]
     struct Model<'a> {
         streams: &'a [FfStream],
@@ -121,130 +118,90 @@ impl FfStream {
     }
 }
 
-/// Набор infohash, для которых в `Data/tracks` есть файл.
-pub struct TracksDb {
-    dir: PathBuf,
-    present: RwLock<HashSet<String>>,
-    /// Файлы пишутся по одному: временное имя у двух записей одной раздачи общее.
-    writing: Mutex<()>,
-}
-
-impl TracksDb {
-    pub fn new(data_dir: impl AsRef<Path>) -> TracksDb {
-        TracksDb {
-            dir: data_dir.as_ref().join("tracks"),
-            present: RwLock::new(HashSet::new()),
-            writing: Mutex::new(()),
-        }
-    }
-
-    /// Обходит `Data/tracks` (`DB.Load`). Учитываются файлы ровно на третьем
-    /// уровне и не короче 16 байт, кроме недописанных ([`TracksDb::put`]).
-    /// Каталога нет — набор пуст.
-    pub fn load(&self) -> io::Result<usize> {
-        let mut loaded = HashSet::new();
-        let dirs = match fs::read_dir(&self.dir) {
-            Ok(d) => d,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
-        for a in dirs {
-            let a = a?;
-            if !a.file_type()?.is_dir() {
-                continue;
-            }
-            for b in fs::read_dir(a.path())? {
-                let b = b?;
-                if !b.file_type()?.is_dir() {
-                    continue;
-                }
-                for c in fs::read_dir(b.path())? {
-                    let c = c?;
-                    let meta = c.metadata()?;
-                    if meta.is_dir() || meta.len() < 16 {
-                        continue;
-                    }
-                    let hash = format!(
-                        "{}{}{}",
-                        a.file_name().to_string_lossy(),
-                        b.file_name().to_string_lossy(),
-                        c.file_name().to_string_lossy()
-                    );
-                    if hash.ends_with(".tmp") {
-                        continue;
-                    }
-                    loaded.insert(crate::gostr::to_lower(&hash));
-                }
-            }
-        }
-        let n = loaded.len();
-        *write(&self.present) = loaded;
-        Ok(n)
-    }
-
-    pub fn count(&self) -> usize {
-        read(&self.present).len()
-    }
-
-    fn path(&self, infohash: &str) -> Option<PathBuf> {
-        if infohash.len() != 40 || !infohash.is_ascii() {
-            return None;
-        }
-        Some(
-            self.dir
-                .join(&infohash[..2])
-                .join(&infohash[2..3])
-                .join(&infohash[3..]),
-        )
-    }
-
-    /// Дорожки раздачи по infohash (`GetByInfoHash`). Файл, который не читается,
-    /// убирается из набора; файл, который не разбирается или пуст, — нет.
-    pub fn get_by_info_hash(&self, infohash: &str) -> Option<Vec<FfStream>> {
-        let infohash = crate::gostr::to_lower(infohash.trim());
-        if !read(&self.present).contains(&infohash) {
-            return None;
-        }
-        let path = self.path(&infohash)?;
-        let body = match fs::read(&path) {
-            Ok(b) => b,
-            Err(_) => {
-                write(&self.present).remove(&infohash);
-                return None;
-            }
-        };
-        parse_model(&body).ok().filter(|s| !s.is_empty())
-    }
-
-    /// Записывает дорожки раздачи (`Put`): файл — как `json.Marshal`
-    /// `FFProbeModel`, раздача — в набор.
-    ///
-    /// Отличие от Go: через временный файл и переименование. Go пишет прямо в
-    /// файл, и запись, оборванная падением, оставляет испорченный.
-    pub fn put(&self, infohash: &str, streams: &[FfStream]) -> io::Result<()> {
-        let invalid = |text: String| io::Error::new(io::ErrorKind::InvalidInput, text);
-        if streams.is_empty() {
-            return Err(invalid("empty ffprobe streams".into()));
-        }
-        let infohash = crate::gostr::to_lower(infohash.trim());
-        let path = self
-            .path(&infohash)
-            .ok_or_else(|| invalid(format!("invalid infohash length: {}", infohash.len())))?;
-        let body = marshal_model(streams);
-        let _writing = lock(&self.writing);
-        fsutil::write_atomic(&path, ".tmp", |w| w.write_all(body.as_bytes()))?;
-        write(&self.present).insert(infohash);
-        Ok(())
+impl Db {
+    /// Дорожки раздачи по infohash (`GetByInfoHash`).
+    pub fn tracks(&self, infohash: &str) -> Option<Vec<FfStream>> {
+        or_empty(self.store.tracks(&info_hash(infohash)?))
     }
 
     /// `GetByMagnet(magnet, types, true)`: для раздачи с плохими типами
     /// (`TheBad`) — ничего. `types` — `None`, если в записи их нет вовсе.
-    pub fn get_by_magnet(&self, magnet: &str, types: Option<&[String]>) -> Option<Vec<FfStream>> {
+    pub fn tracks_by_magnet(
+        &self,
+        magnet: &str,
+        types: Option<&[String]>,
+    ) -> Option<Vec<FfStream>> {
         if types.is_some_and(the_bad) {
             return None;
         }
-        self.get_by_info_hash(&info_hash_from_magnet(magnet)?)
+        self.tracks(&info_hash_from_magnet(magnet)?)
     }
+
+    pub fn has_tracks(&self, infohash: &str) -> bool {
+        info_hash(infohash).is_some_and(|hash| or_empty(self.store.has_tracks(&hash)))
+    }
+
+    /// У скольких раздач есть дорожки.
+    pub fn track_count(&self) -> usize {
+        or_empty(self.store.track_count())
+    }
+
+    /// Записывает дорожки раздачи (`Put`). Тексты отказов — Go.
+    pub fn save_tracks(&self, infohash: &str, streams: &[FfStream]) -> Result<(), SaveTracksError> {
+        if streams.is_empty() {
+            return Err(SaveTracksError::Empty);
+        }
+        let infohash = infohash.trim();
+        let hash = info_hash(infohash).ok_or(SaveTracksError::InfoHash(infohash.len()))?;
+        self.store
+            .save_tracks(&hash, marshal_model(streams).as_bytes())
+            .map_err(SaveTracksError::Db)?;
+        self.note_written();
+        Ok(())
+    }
+}
+
+/// Почему дорожки не записались.
+#[derive(Debug)]
+pub enum SaveTracksError {
+    Empty,
+    /// Это не infohash; число — его длина.
+    InfoHash(usize),
+    Db(DbError),
+}
+
+impl fmt::Display for SaveTracksError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SaveTracksError::Empty => f.write_str("empty ffprobe streams"),
+            SaveTracksError::InfoHash(len) => write!(f, "invalid infohash length: {len}"),
+            SaveTracksError::Db(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SaveTracksError {}
+
+/// Infohash байтами.
+pub type InfoHash = [u8; 20];
+
+/// Infohash из 40 шестнадцатеричных знаков в любом регистре.
+pub fn info_hash(infohash: &str) -> Option<InfoHash> {
+    let (digits, rest) = infohash.as_bytes().as_chunks::<2>();
+    let mut hash = [0; 20];
+    if digits.len() != hash.len() || !rest.is_empty() {
+        return None;
+    }
+    let digit = |c: u8| char::from(c).to_digit(16);
+    for (byte, [high, low]) in hash.iter_mut().zip(digits) {
+        *byte = (digit(*high)? << 4 | digit(*low)?) as u8;
+    }
+    Some(hash)
+}
+
+/// Infohash текстом, в нижнем регистре.
+pub fn hash_text(infohash: &InfoHash) -> String {
+    infohash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `TheBad`: без типов, спорт, ТВ-шоу и документальные сериалы не анализируются.

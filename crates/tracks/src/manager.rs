@@ -4,7 +4,7 @@
 //! месяц, 3 — за год, 4 — старше года и давно не обновлявшиеся, 5 — старше
 //! года, но обновлённые за месяц. Проход отбирает раздачи без дорожек, от
 //! новых к старым, и по одной отдаёт их [`Analyzer`]. Дорожки ложатся в
-//! `Data/tracks`, а неудача прибавляет записи попытку (`ffprobe_tryingdata`):
+//! базу, а неудача прибавляет записи попытку (`ffprobe_tryingdata`):
 //! после `tracksatempt` попыток раздачу больше не берут. В первом цикле попытки
 //! не считаются, как в Go: у свежей раздачи сиды ещё появятся.
 //!
@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,18 +43,16 @@ use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::Instant;
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::tracks::{FfStream, TracksDb, parse_info_hash, the_bad};
-use ulov_filedb::{
-    Bucket, Db, Key, Torrent, as_int, as_string, as_string_slice, go_errno_text, torrent_time,
+use ulov_filedb::tracks::{
+    FfStream, InfoHash, SaveTracksError, hash_text, info_hash, parse_info_hash, the_bad,
 };
+use ulov_filedb::{Bucket, Db, Key, Torrent, as_int, as_string, as_string_slice, torrent_time};
 
-use crate::{Analyzer, parse_hash};
+use crate::Analyzer;
 
 /// Пауза после запуска.
 const START_DELAY: Duration = Duration::from_secs(20);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-
-type InfoHash = [u8; 20];
 
 /// Запись базы в очереди прохода: 48 байт, ключ — общий с индексом.
 #[derive(Debug, Clone)]
@@ -96,10 +94,6 @@ fn url_id(url: &str) -> u64 {
     h.finish()
 }
 
-fn hash_text(infohash: &InfoHash) -> String {
-    infohash.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// Раздача, у которой ещё нет дорожек.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -122,7 +116,6 @@ pub struct Record {
 
 pub struct Manager {
     db: Arc<Db>,
-    tracks: Arc<TracksDb>,
     log_dir: PathBuf,
     analyzer: Arc<dyn Analyzer>,
 }
@@ -130,13 +123,11 @@ pub struct Manager {
 impl Manager {
     pub fn new(
         db: Arc<Db>,
-        tracks: Arc<TracksDb>,
         data_dir: impl Into<PathBuf>,
         analyzer: Arc<dyn Analyzer>,
     ) -> Arc<Manager> {
         Arc::new(Manager {
             db,
-            tracks,
             log_dir: data_dir.into().join("log"),
             analyzer,
         })
@@ -246,20 +237,20 @@ impl Manager {
         processed
     }
 
-    /// Дорожки уже есть: их мог записать и соседний цикл. Файл, который не
-    /// разбирается, не считается.
+    /// Дорожки уже есть: их мог записать и соседний цикл. Испорченная запись не
+    /// считается: анализ запишет её заново.
     async fn has_tracks(&self, torrent: &[Queued]) -> bool {
         let Some(infohash) = torrent[0].infohash else {
             return false;
         };
-        let tracks = self.tracks.clone();
-        spawn_blocking(move || tracks.get_by_info_hash(&hash_text(&infohash)).is_some())
+        let db = self.db.clone();
+        spawn_blocking(move || db.tracks(&hash_text(&infohash)).is_some())
             .await
             .unwrap_or(false)
     }
 
     /// `Add`: анализ одной раздачи. `false` — остановка или дорожки не
-    /// записались на диск.
+    /// записались.
     async fn add(
         self: &Arc<Self>,
         candidate: &Candidate,
@@ -335,20 +326,20 @@ impl Manager {
         .await;
     }
 
-    /// `SaveTrackResults`: дорожки — в `Data/tracks`, языки звука — в журнал.
+    /// `SaveTrackResults`: дорожки — в базу, языки звука — в журнал.
     pub fn save_track_results(
         &self,
         streams: &[FfStream],
         infohash: &str,
         typetask: u8,
-    ) -> io::Result<()> {
+    ) -> Result<(), SaveTracksError> {
         if streams.is_empty() {
             return Ok(());
         }
-        if let Err(e) = self.tracks.put(infohash, streams) {
+        if let Err(e) = self.db.save_tracks(infohash, streams) {
             self.log(
                 typetask,
-                &format!("Ошибка при сохранении данных в файл: {}", go_errno_text(&e)),
+                &format!("Ошибка при сохранении данных в файл: {e}"),
             );
             return Err(e);
         }
@@ -403,7 +394,7 @@ impl Manager {
                 let queued = Queued {
                     key: item.key.clone(),
                     url: url_id(url),
-                    infohash: parse_info_hash(&magnet).ok().and_then(|h| parse_hash(&h)),
+                    infohash: parse_info_hash(&magnet).ok().and_then(|h| info_hash(&h)),
                     first: false,
                 };
                 found.push((torrent_time(t, "updateTime"), queued));
@@ -447,7 +438,7 @@ impl Manager {
             };
             let magnet = as_string(t.get("magnet")).trim().to_owned();
             let infohash = parse_info_hash(&magnet);
-            if infohash.as_deref().ok().and_then(parse_hash) != queued.infohash {
+            if infohash.as_deref().ok().and_then(info_hash) != queued.infohash {
                 continue;
             }
             let attempt = as_int(t.get("ffprobe_tryingdata"));

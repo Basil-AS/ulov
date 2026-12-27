@@ -10,6 +10,8 @@ cd "$dir"
 # База прежних версий: при первом запуске она переносится в ulov.db.
 mkdir Data
 cp -r "$old_base" Data/fdb
+mkdir -p Data/tracks/01/2
+echo '{"streams": [{"index": 0, "codec_type": "video"}]}' > Data/tracks/01/2/3456789abcdef0123456789abcdef01234567
 "$binary" --version
 "$binary" > server.log 2>&1 &
 pid=$!
@@ -41,6 +43,7 @@ tar -tzf backup.tar.gz | grep init.yaml
 ls Data
 "$binary" maintain | grep 'clean: no unreadable buckets'
 grep -E 'moved [1-9][0-9]* releases' server.log
+grep 'moved tracks of 1 releases' server.log
 for _ in $(seq 20); do
     if ls Data/backup/ulov-*.db 2> /dev/null; then break; fi
     sleep 1

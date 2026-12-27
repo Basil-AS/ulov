@@ -170,7 +170,7 @@ disable_trackers: []
 # When enabled, Ulov fetches the beginning of the biggest video file of each
 # release over BitTorrent (into memory, nothing is written to disk and nothing is
 # seeded), runs ffprobe on it and stores the audio, video and subtitle tracks in
-# Data/tracks. Voices and languages of a release are then taken from its tracks.
+# the database. Voices and languages of a release are then taken from its tracks.
 #
 # Costs: one release at a time, roughly 1-40 MB of traffic each, and outgoing
 # connections to peers from your address (random ports, nothing to forward).

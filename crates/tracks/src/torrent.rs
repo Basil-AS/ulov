@@ -93,7 +93,7 @@ impl TorrentAnalyzer {
         permit: OwnedSemaphorePermit,
     ) -> Result<Vec<FfStream>, String> {
         let config = Config {
-            hash: crate::parse_hash(infohash).ok_or("bad infohash")?,
+            hash: ulov_filedb::tracks::info_hash(infohash).ok_or("bad infohash")?,
             trackers: trackers(infohash, magnets, self.opts.local),
             peers: self.opts.peers.clone(),
             dht: self.opts.dht.clone(),

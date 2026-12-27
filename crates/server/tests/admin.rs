@@ -9,7 +9,6 @@ use std::sync::Arc;
 use axum::http::{HeaderMap, HeaderValue, Method};
 use serde_json::Value;
 use ulov_filedb::Db;
-use ulov_filedb::tracks::TracksDb;
 use ulov_server::{Request, Response, Server, VersionInfo};
 
 const CONFIG: &str = "apikey: k\nglobalproxy:\n  - pattern: x\n    username: puser\n    password: ppass\n    list:\n      - socks5://127.0.0.1:9050\nRutor:\n  cookie: \"sid=live\"\n";
@@ -21,14 +20,13 @@ fn server(work: &Path, yaml: &str) -> Arc<Server> {
     let (cfg, warnings) = ulov_config::parse(yaml);
     assert!(warnings.is_empty(), "{warnings:?}");
     let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
-    let tracks = Arc::new(TracksDb::new(&data));
     let version = VersionInfo {
         version: "dev".into(),
         git_sha: "unknown".into(),
         git_branch: "unknown".into(),
         build_date: String::new(),
     };
-    let s = Server::new(cfg, db, tracks, version);
+    let s = Server::new(cfg, db, version);
     s.set_work_dir(work);
     s
 }

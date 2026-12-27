@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use ulov_config::Config;
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::tracks::{self, FfStream, TracksDb};
+use ulov_filedb::tracks::{self, FfStream};
 use ulov_filedb::{Bucket, Db, as_int};
 use ulov_tracks::Analyzer;
 use ulov_tracks::manager::{Candidate, Manager, Record};
@@ -34,7 +34,6 @@ struct Golden {
     process: Vec<Process>,
     same_bucket_seed: Seed,
     same_bucket_results: Vec<String>,
-    save_blocked: String,
     save: Vec<Save>,
     save_count: usize,
 }
@@ -178,7 +177,6 @@ impl Analyzer for Fake {
 struct Stand {
     data: PathBuf,
     db: Arc<Db>,
-    tracks: Arc<TracksDb>,
     manager: Arc<Manager>,
     stop_tx: watch::Sender<bool>,
     stop: watch::Receiver<bool>,
@@ -198,14 +196,11 @@ fn stand(cfg: Config, analyzer: Arc<Fake>, seed: impl FnOnce(&Path)) -> Stand {
     std::fs::create_dir_all(data.join("fdb")).unwrap();
     seed(&data);
     let db = Arc::new(Db::open(cfg, &data).unwrap());
-    let tracks = Arc::new(TracksDb::new(&data));
-    tracks.load().unwrap();
-    let manager = Manager::new(db.clone(), tracks.clone(), &data, analyzer);
+    let manager = Manager::new(db.clone(), &data, analyzer);
     let (stop_tx, stop) = watch::channel(false);
     Stand {
         data,
         db,
-        tracks,
         manager,
         stop_tx,
         stop,
@@ -626,14 +621,12 @@ async fn an_attempt_goes_to_every_record() {
 #[test]
 fn saved_tracks_like_go() {
     let g = golden();
-    let s = stand(config(), Fake::failing(), |data| {
-        write_file(
-            &data.join("tracks").join(&g.save_blocked),
-            b"a file, not a directory",
-        );
-    });
+    let s = stand(config(), Fake::failing(), |_| {});
     let mut logged = 0;
-    for (i, want) in g.save.iter().enumerate() {
+    // Каталогов, которые нельзя создать, больше нет: дорожки лежат в базе.
+    let on_disk = |want: &Save| want.error.starts_with("mkdir ");
+    assert_eq!(g.save.iter().filter(|w| on_disk(w)).count(), 1);
+    for (i, want) in g.save.iter().enumerate().filter(|(_, w)| !on_disk(w)) {
         let name = &want.name;
         let mut body = want.body.clone().into_bytes();
         while let Some(at) = body.windows(9).position(|w| w == b"%BADUTF8%") {
@@ -644,40 +637,20 @@ fn saved_tracks_like_go() {
         let Ok(streams) = parsed else { continue };
         let task = (i % 5 + 1) as u8;
         let saved = s.manager.save_track_results(&streams, &want.infohash, task);
-        // У Go ошибка каталога — с путём (`mkdir Data/tracks/bb: …`).
-        let reason = want.error.rsplit(": ").next().unwrap();
-        match saved {
-            Ok(()) => assert_eq!(want.error, "", "{name}"),
-            Err(e) if want.error.starts_with("mkdir ") => {
-                assert_eq!(ulov_filedb::go_errno_text(&e), reason, "{name}");
-            }
-            Err(e) => assert_eq!(e.to_string(), want.error, "{name}"),
-        }
+        let error = saved.map_or_else(|e| e.to_string(), |()| String::new());
+        assert_eq!(error, want.error, "{name}");
         let log = s.log();
-        let expected: Vec<String> = want
-            .log
-            .iter()
-            .map(|l| match l.split_once("mkdir ") {
-                Some((head, _)) => format!("{head}{reason}\n"),
-                None => l.clone(),
-            })
-            .collect();
-        assert_eq!(log[logged..], expected, "{name}");
+        assert_eq!(log[logged..], want.log, "{name}");
         logged = log.len();
         if !want.file.is_empty() {
-            let file = std::fs::read(s.data.join("tracks").join(&want.file)).unwrap();
-            assert_eq!(String::from_utf8(file).unwrap(), want.content, "{name}");
-            // Записанное читается обратно тем же.
-            assert_eq!(
-                s.tracks.get_by_info_hash(want.infohash.trim()),
-                Some(streams),
-                "{name}"
-            );
+            // В базе то же, что Go записал в файл.
+            let found = s.db.tracks(want.infohash.trim());
+            let file = tracks::parse_model(want.content.as_bytes()).unwrap();
+            assert_eq!(found, Some(file), "{name}");
+            assert_eq!(found, Some(streams), "{name}");
         }
     }
-    assert_eq!(s.tracks.count(), g.save_count);
-    let fresh = TracksDb::new(&s.data);
-    assert_eq!(fresh.load().unwrap(), g.save_count, "остались лишние файлы");
+    assert_eq!(s.db.track_count(), g.save_count);
 }
 
 // ------------------------------------------------------------ отличия от Go
@@ -747,7 +720,7 @@ async fn tracks_are_saved_and_not_asked_again() {
     let s = stand(config(), fake.clone(), plain(1..=2));
     assert_eq!(s.pass(2, time(NOW)).await, 2);
     assert_eq!(fake.hashes(), [hash(2), hash(1)]);
-    assert_eq!(s.tracks.get_by_info_hash(&hash(1)), Some(audio("rus")));
+    assert_eq!(s.db.tracks(&hash(1)), Some(audio("rus")));
     assert_eq!(
         (s.attempt("b:1", "http://1"), s.attempt("b:2", "http://2")),
         (0, 1)
@@ -779,31 +752,50 @@ async fn tracks_of_another_loop_are_noticed() {
         Err("no peers".to_string())
     });
     let s = stand(config(), fake.clone(), plain(1..=2));
-    let tracks = s.tracks.clone();
+    let db = s.db.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(300)).await;
-        tracks.put(&hash(1), &audio("eng")).unwrap();
+        db.save_tracks(&hash(1), &audio("eng")).unwrap();
     });
     assert_eq!(s.pass(2, time(NOW)).await, 1);
     assert_eq!(fake.hashes(), [hash(2)]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unwritable_file_is_not_an_attempt() {
+async fn a_failed_save_is_not_an_attempt() {
     let fake = Fake::new(async |_| Ok(audio("rus")));
-    let s = stand(config(), fake, |data| {
-        plain(1..=1)(data);
-        write_file(&data.join("tracks").join(&hash(1)[..2]), b"a file");
-    });
+    let s = stand(config(), fake, plain(1..=1));
+    let base = rusqlite::Connection::open(s.data.join(ulov_filedb::DB_FILE)).unwrap();
+    base.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON tracks BEGIN SELECT RAISE(ABORT, 'no room'); END",
+    )
+    .unwrap();
     assert_eq!(s.pass(2, time(NOW)).await, 0);
     assert_eq!(s.attempt("b:1", "http://1"), 0);
     assert_eq!(
         s.messages(3),
         [
-            "Ошибка при сохранении данных в файл: not a directory",
+            "Ошибка при сохранении данных в файл: database: no room",
             "end typetask=2"
         ]
     );
+}
+
+/// Испорченная запись о дорожках — повод собрать их заново.
+#[tokio::test(start_paused = true)]
+async fn damaged_tracks_are_analysed_again() {
+    let fake = Fake::new(async |_| Ok(audio("rus")));
+    let s = stand(config(), fake.clone(), plain(1..=2));
+    for n in 1..=2 {
+        s.db.save_tracks(&hash(n), &audio("eng")).unwrap();
+    }
+    let base = rusqlite::Connection::open(s.data.join(ulov_filedb::DB_FILE)).unwrap();
+    let damaged = ulov_filedb::tracks::info_hash(&hash(1)).unwrap();
+    base.execute("UPDATE tracks SET body=x'0001' WHERE hash=?1", [damaged])
+        .unwrap();
+    assert_eq!(s.pass(2, time(NOW)).await, 1);
+    assert_eq!(fake.hashes(), [hash(1)]);
+    assert_eq!(s.db.tracks(&hash(1)), Some(audio("rus")));
 }
 
 /// Правка парсера, сделанная во время анализа, остаётся, и попытка — вместе с
@@ -1010,7 +1002,7 @@ async fn a_stop_is_not_an_attempt() {
         let s = stand(config(), fake.clone(), plain(1..=2));
         if at == 60 {
             // У второй дорожки уже есть: проход кончается и на ней.
-            s.tracks.put(&hash(1), &audio("rus")).unwrap();
+            s.db.save_tracks(&hash(1), &audio("rus")).unwrap();
         }
         let start = Instant::now();
         // Анализ начинается через 2–5 с: последняя остановка — через секунду

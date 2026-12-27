@@ -5,13 +5,16 @@
 //! - `releases` — раздачи. Строки одного ключа лежат в файле подряд: номер строки —
 //!   номер ключа × [`SPAN`] плюс порядковый. Бакет — одно-два чтения с диска, и
 //!   отдельный индекс ему не нужен.
-//! - `dicts` — словари zstd. Записи короткие и похожие: без словаря они сжимаются
-//!   вдвое хуже.
+//! - `tracks` — дорожки раздач по infohash ([`tracks`]).
+//! - `dicts` — словари zstd, у раздач и у дорожек свой. Записи короткие и похожие:
+//!   без словаря они сжимаются вдвое хуже.
 //!
 //! Пишет одно соединение, читают остальные: читатель видит базу на начало своего
 //! запроса и писателя не ждёт (WAL). `synchronous=NORMAL`: убитый процесс не теряет
 //! ничего, а отключение питания — то, что записано после последнего переноса журнала
 //! в базу ([`Store::checkpoint`]).
+
+pub(crate) mod tracks;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -38,7 +41,7 @@ pub const FILE: &str = "ulov.db";
 /// Столько строк может быть у одного ключа.
 const SPAN: i64 = 1 << 20;
 
-/// Меняется вместе со схемой.
+/// Меняется, когда схему уже не поймёт прежняя версия программы.
 const VERSION: i64 = 1;
 
 const TABLES: &str = "
@@ -132,6 +135,21 @@ pub(crate) type Result<T> = std::result::Result<T, DbError>;
 
 type Dicts = HashMap<u8, Arc<[u8]>>;
 
+/// Чей это словарь; число — его номер в таблице `dicts`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Dict {
+    Releases = 1,
+    Tracks = 2,
+}
+
+pub(crate) fn add_dict(conn: &Connection, dict: Dict, data: &[u8]) -> Result<()> {
+    conn.execute(
+        "INSERT INTO dicts VALUES(?1, ?2)",
+        params![dict as u8, data],
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- записи
 
 /// Строка таблицы `releases` без номера.
@@ -170,17 +188,25 @@ impl Serialize for Body<'_> {
 pub(crate) struct Packer {
     dict: u8,
     zstd: Compressor<'static>,
-    json: Vec<u8>,
 }
 
 impl Packer {
-    pub fn new(dicts: &Dicts) -> Result<Packer> {
-        let newest = dicts.iter().max_by_key(|d| d.0);
+    pub fn new(dict: Option<(Dict, &[u8])>) -> Result<Packer> {
         Ok(Packer {
-            dict: newest.map_or(0, |d| *d.0),
-            zstd: Compressor::with_dictionary(3, newest.map_or(&[][..], |d| d.1))?,
-            json: Vec::new(),
+            dict: dict.map_or(0, |(dict, _)| dict as u8),
+            zstd: Compressor::with_dictionary(3, dict.map_or(&[][..], |(_, data)| data))?,
         })
+    }
+
+    /// Со словарём из `dicts`, если он там есть.
+    fn with(dicts: &Dicts, dict: Dict) -> Result<Packer> {
+        Packer::new(dicts.get(&(dict as u8)).map(|data| (dict, &data[..])))
+    }
+
+    pub fn pack_json(&mut self, json: &[u8]) -> Result<Vec<u8>> {
+        let mut body = vec![self.dict];
+        body.extend(self.zstd.compress(json)?);
+        Ok(body)
     }
 
     pub fn pack(&mut self, url: &str, t: Option<&Torrent>) -> Result<Record> {
@@ -192,11 +218,7 @@ impl Packer {
                 body: None,
             });
         };
-        self.json.clear();
-        let body = Body { url, record: t };
-        serde_json::to_writer(&mut self.json, &body).map_err(io::Error::from)?;
-        let mut body = vec![self.dict];
-        body.extend(self.zstd.compress(&self.json)?);
+        let body = self.pack_json(&record_json(url, t)?)?;
         let tracker = as_string(t.get("trackerName")).into_owned();
         Ok(Record {
             uid: release_uid(&tracker, url),
@@ -234,11 +256,8 @@ struct Unpacker {
 }
 
 impl Unpacker {
-    fn unpack(&mut self, base: &Base, url: &str, body: &[u8]) -> Result<Arc<Torrent>> {
-        let bad = |reason: String| DbError::Record {
-            url: url.to_owned(),
-            reason,
-        };
+    /// JSON из сжатой записи; `bad` — ошибка о том, чья она.
+    fn json(&mut self, base: &Base, body: &[u8], bad: impl Fn(String) -> DbError) -> Result<&[u8]> {
         let [dict, packed @ ..] = body else {
             return Err(bad("not a packed record".into()));
         };
@@ -263,7 +282,16 @@ impl Unpacker {
         let zstd = self.dicts.get_mut(dict).expect("just added");
         zstd.decompress_to_buffer(packed, &mut self.json)
             .map_err(|e| bad(e.to_string()))?;
-        let mut t: Torrent = serde_json::from_slice(&self.json).map_err(|e| bad(e.to_string()))?;
+        Ok(&self.json)
+    }
+
+    fn unpack(&mut self, base: &Base, url: &str, body: &[u8]) -> Result<Arc<Torrent>> {
+        let bad = |reason: String| DbError::Record {
+            url: url.to_owned(),
+            reason,
+        };
+        let json = self.json(base, body, bad)?;
+        let mut t: Torrent = serde_json::from_slice(json).map_err(|e| bad(e.to_string()))?;
         if t.remove(NO_URL).is_none() && !t.contains_key("url") {
             t.insert("url".into(), Value::from(url));
         }
@@ -305,7 +333,8 @@ struct Reader {
 
 struct Writer {
     conn: Connection,
-    packer: Packer,
+    releases: Packer,
+    tracks: Packer,
     trackers: HashMap<String, i64>,
 }
 
@@ -723,12 +752,14 @@ impl Store {
             .prepare("SELECT name, id FROM trackers")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let packer = Packer::new(&read(&base.dicts))?;
+        let releases = Packer::with(&read(&base.dicts), Dict::Releases)?;
+        let tracks = Packer::with(&read(&base.dicts), Dict::Tracks)?;
         Ok(Store {
             base,
             writer: Mutex::new(Writer {
                 conn,
-                packer,
+                releases,
+                tracks,
                 trackers,
             }),
         })
@@ -747,13 +778,14 @@ impl Store {
         let mut writer = lock(&self.writer);
         let Writer {
             conn,
-            packer,
+            releases,
             trackers,
+            ..
         } = &mut *writer;
         let known = trackers.len();
         let done = (|| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            save_in(&tx, packer, trackers, key, changes, whole, updated)?;
+            save_in(&tx, releases, trackers, key, changes, whole, updated)?;
             Ok(tx.commit()?)
         })();
         if done.is_err() && trackers.len() != known {
@@ -779,13 +811,42 @@ impl Store {
         Ok(())
     }
 
-    /// Строит словарь по раздачам базы, если его нет, а раздач уже много; новые
-    /// записи сжимаются с ним. Так у новой установки: старую базу со словарём
-    /// записывает сразу перенос.
+    /// Строит словари, которых ещё нет, если записей уже много; новые записи
+    /// сжимаются с ними. Так у новой установки: при переносе старой базы словари
+    /// строятся сразу.
     pub fn train(&self) -> Result<bool> {
-        if !read(&self.dicts).is_empty() {
+        let releases = self.train_one(Dict::Releases, || self.release_samples())?;
+        let tracks = self.train_one(Dict::Tracks, || self.track_samples(20_000))?;
+        Ok(releases || tracks)
+    }
+
+    fn train_one(
+        &self,
+        dict: Dict,
+        samples: impl FnOnce() -> Result<Vec<Vec<u8>>>,
+    ) -> Result<bool> {
+        if read(&self.dicts).contains_key(&(dict as u8)) {
             return Ok(false);
         }
+        let Some(data) = train(&samples()?)? else {
+            return Ok(false);
+        };
+        let mut writer = lock(&self.writer);
+        add_dict(&writer.conn, dict, &data)?;
+        let packer = Packer::new(Some((dict, &data)))?;
+        match dict {
+            Dict::Releases => writer.releases = packer,
+            Dict::Tracks => writer.tracks = packer,
+        }
+        self.remember_dict(dict, data);
+        Ok(true)
+    }
+
+    fn remember_dict(&self, dict: Dict, data: Vec<u8>) {
+        write(&self.dicts).insert(dict as u8, data.into());
+    }
+
+    fn release_samples(&self) -> Result<Vec<Vec<u8>>> {
         let mut samples = Vec::new();
         let last = self.last_name()?;
         let step = (last / 20).max(1);
@@ -793,22 +854,12 @@ impl Store {
             for (_, bucket) in self.portion(from, from + step.min(500))? {
                 for (url, t) in bucket.iter().flatten() {
                     if let Some(record) = t {
-                        samples.push(sample(url, record)?);
+                        samples.push(record_json(url, record)?);
                     }
                 }
             }
         }
-        let Some(dict) = train(&samples)? else {
-            return Ok(false);
-        };
-        let mut writer = lock(&self.writer);
-        writer
-            .conn
-            .execute("INSERT INTO dicts VALUES(1, ?1)", [&dict])?;
-        let dicts = Dicts::from([(1, dict.into())]);
-        writer.packer = Packer::new(&dicts)?;
-        *write(&self.dicts) = dicts;
-        Ok(true)
+        Ok(samples)
     }
 }
 
@@ -823,8 +874,8 @@ fn sql_limit(limit: usize) -> i64 {
 /// Из скольких записей стоит строить словарь.
 const MIN_SAMPLES: usize = 5000;
 
-/// Запись, по которой строится словарь.
-pub(crate) fn sample(url: &str, record: &Torrent) -> Result<Vec<u8>> {
+/// Запись в том виде, в каком её сжимают; по таким же строится словарь.
+pub(crate) fn record_json(url: &str, record: &Torrent) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&Body { url, record }).map_err(io::Error::from)?)
 }
 

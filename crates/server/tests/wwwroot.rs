@@ -9,7 +9,6 @@ use std::time::{Duration, SystemTime};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use serde_json::json;
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::tracks::TracksDb;
 use ulov_filedb::{Bucket, Db};
 use ulov_server::{Request, Response, Server, VersionInfo};
 
@@ -17,14 +16,13 @@ fn server(dir: &Path) -> Arc<Server> {
     std::fs::create_dir_all(dir.join("temp")).unwrap();
     let (cfg, _) = ulov_config::parse("");
     let db = Arc::new(Db::open(cfg.clone(), dir).unwrap());
-    let tracks = Arc::new(TracksDb::new(dir));
     let version = VersionInfo {
         version: "dev".into(),
         git_sha: "unknown".into(),
         git_branch: "unknown".into(),
         build_date: String::new(),
     };
-    Server::new(cfg, db, tracks, version)
+    Server::new(cfg, db, version)
 }
 
 async fn get(

@@ -7,6 +7,7 @@
 
 mod bucket;
 mod master;
+pub(crate) mod tracks;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -20,7 +21,7 @@ use rusqlite::Connection;
 use crate::fsutil;
 use crate::gotime::{self, GoTime};
 use crate::keys;
-use crate::store::{self, Packer, Record, Result};
+use crate::store::{self, Dict, Packer, Record, Result};
 use crate::value::{Bucket, torrent_key, torrent_time};
 
 /// Из стольких бакетов берутся записи для словаря.
@@ -167,7 +168,7 @@ impl OldBase<'_> {
             };
             for (url, t) in bucket.iter().take(3) {
                 if let Some(t) = t {
-                    samples.push(store::sample(url, t)?);
+                    samples.push(store::record_json(url, t)?);
                 }
             }
         }
@@ -176,10 +177,9 @@ impl OldBase<'_> {
 
     /// Читает файлы в несколько потоков и пишет раздачи в `conn`.
     fn copy(&self, keys: &[(String, i64)], conn: &Connection) -> Result<Moved> {
-        let mut dicts = HashMap::new();
-        if let Some(dict) = self.dictionary(keys)? {
-            conn.execute("INSERT INTO dicts VALUES(1, ?1)", [&dict])?;
-            dicts.insert(1, dict.into());
+        let dict = self.dictionary(keys)?;
+        if let Some(dict) = &dict {
+            store::add_dict(conn, Dict::Releases, dict)?;
         }
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -187,9 +187,9 @@ impl OldBase<'_> {
             let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
             let threads: Vec<_> = (0..threads.min(8))
                 .map(|_| {
-                    let (tx, next, dicts) = (tx.clone(), &next, &dicts);
+                    let (tx, next, dict) = (tx.clone(), &next, dict.as_deref());
                     scope.spawn(move || -> Result<()> {
-                        let mut packer = Packer::new(dicts)?;
+                        let mut packer = Packer::new(dict.map(|d| (Dict::Releases, d)))?;
                         while let Some((key, at)) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let rows = match self.bucket(key) {
                                 Ok(bucket) => Some(pack(&bucket, &mut packer)?),

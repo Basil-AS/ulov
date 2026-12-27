@@ -15,7 +15,6 @@ use ulov_cron::Cron;
 use ulov_fetch::flare::{BoxFuture, V1Request, V1Response};
 use ulov_fetch::{Fetcher, FlareBackend};
 use ulov_filedb::Db;
-use ulov_filedb::tracks::TracksDb;
 use ulov_server::{Request, Server, VersionInfo};
 
 struct NoFlare;
@@ -85,12 +84,7 @@ fn server(data: &Path, host: &str, delay_ms: i64) -> Arc<Server> {
         git_branch: "t".into(),
         build_date: "t".into(),
     };
-    let s = Server::new(
-        cfg.clone(),
-        db.clone(),
-        Arc::new(TracksDb::new(data)),
-        version,
-    );
+    let s = Server::new(cfg.clone(), db.clone(), version);
     s.set_cron(Cron::new(cfg, db, fetcher, data));
     s
 }
@@ -171,7 +165,6 @@ async fn routes_reply_and_record() {
     let bare = Server::new(
         ulov_config::Config::defaults(),
         Arc::new(Db::open(ulov_config::Config::defaults(), dir.path()).unwrap()),
-        Arc::new(TracksDb::new(dir.path())),
         VersionInfo {
             version: String::new(),
             git_sha: String::new(),

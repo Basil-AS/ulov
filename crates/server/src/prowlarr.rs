@@ -142,7 +142,7 @@ fn is_serial(q: &ulov_filedb::gourl::Values) -> i64 {
 }
 
 fn release(s: &Server, mut t: Torrent, rqnum: bool, enrich: bool) -> Value {
-    enrich_with_tracks(&mut t, &s.tracks);
+    enrich_with_tracks(&mut t, &s.db);
     let (_, display) = display_title(&t, enrich);
     let magnet = s_str(t.get("magnet")).to_string();
     let details = normalize_detail_url(t.get("url"));

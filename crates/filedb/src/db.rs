@@ -13,7 +13,7 @@ use crate::fulldetails::{needs_details, update_full_details};
 use crate::gotime::{self, GoTime};
 use crate::keys::Key;
 use crate::store::{self, Change, DbError, Entry, Store};
-use crate::tracks::{TracksDb, info_hash_from_magnet};
+use crate::tracks::info_hash_from_magnet;
 use crate::value::{self, Bucket, Torrent};
 use crate::{fsutil, import, lock, read, write};
 
@@ -70,8 +70,6 @@ pub struct Db {
     shards: Box<[Mutex<()>]>,
     /// Есть записанное, но ещё не перенесённое из журнала в базу.
     written: AtomicBool,
-    /// Дорожки для озвучек в [`update_full_details`] (`SetFFProbeLookup`).
-    tracks: RwLock<Option<Arc<TracksDb>>>,
     /// Журнал изменений (`logFdb`); заводится при создании базы, как в Go, и
     /// перечитанный конфиг его не включает и не выключает.
     fdb_log: Option<FdbLog>,
@@ -120,13 +118,16 @@ impl Db {
                 config.log_fdb_max_files,
             )
         });
+        let store = Store::open(&path)?;
+        if !store.has_tracks_table()? {
+            import::tracks::run(&data_dir, &store)?;
+        }
         Ok(Db {
-            store: Store::open(&path)?,
+            store,
             data_dir,
             config: RwLock::new(Arc::new(config)),
             shards: (0..KEY_SHARDS).map(|_| Mutex::new(())).collect(),
             written: AtomicBool::new(false),
-            tracks: RwLock::new(None),
             fdb_log,
         })
     }
@@ -136,19 +137,12 @@ impl Db {
         self.store.check()
     }
 
-    /// Сведения о дорожках, из которых [`Db::save_bucket`] берёт озвучки по
-    /// названиям аудиодорожек (`SetFFProbeLookup`).
-    pub fn set_tracks(&self, tracks: Arc<TracksDb>) {
-        *write(&self.tracks) = Some(tracks);
-    }
-
     /// Вычисляемые поля записей (`prepareBucketDetails`).
     pub(crate) fn prepare_details<'a>(&self, records: impl Iterator<Item = &'a mut Arc<Torrent>>) {
-        let tracks = read(&self.tracks).clone();
         for t in records {
             // Запись, в которой нечего менять, остаётся общей с другими копиями бакета.
             if needs_details(t) {
-                update_full_details(Arc::make_mut(t), tracks.as_deref());
+                update_full_details(Arc::make_mut(t), Some(self));
             }
         }
     }
@@ -281,11 +275,16 @@ impl Db {
             (log, self.open_read(key).unwrap_or_default())
         });
         self.store.save(key, changes, replace, updated)?;
-        self.written.store(true, Ordering::SeqCst);
+        self.note_written();
         if let Some((log, old)) = old {
             log.log_bucket_changes(key, &old, &self.open_read(key)?);
         }
         Ok(())
+    }
+
+    /// Есть что переносить из журнала в базу.
+    pub(crate) fn note_written(&self) {
+        self.written.store(true, Ordering::SeqCst);
     }
 
     /// Число попыток анализа дорожек (`ffprobe_tryingdata`) у записи `url` ключа

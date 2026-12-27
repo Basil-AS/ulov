@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use axum::http::{HeaderMap, Method};
 use serde_json::{Value, json};
-use ulov_filedb::tracks::TracksDb;
 use ulov_filedb::{Bucket, Db, GoTime, Torrent, name_to_hash};
 use ulov_server::{Request, Server, VersionInfo};
 
@@ -20,14 +19,13 @@ fn server(dir: &Path, yaml: &str) -> Arc<Server> {
     let (cfg, warnings) = ulov_config::parse(yaml);
     assert!(warnings.is_empty(), "{warnings:?}");
     let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
-    let tracks = Arc::new(TracksDb::new(&data));
     let version = VersionInfo {
         version: "dev".into(),
         git_sha: "unknown".into(),
         git_branch: "unknown".into(),
         build_date: String::new(),
     };
-    let s = Server::new(cfg, db, tracks, version);
+    let s = Server::new(cfg, db, version);
     s.set_work_dir(dir);
     s
 }
@@ -356,7 +354,7 @@ async fn selezen_urls_default_to_selezen_top() {
 
 /// `updatedetails` считает озвучки и языки заново и у обработанной записи (Go
 /// обновляет ей только размер): так старые записи получают озвучки по словарю.
-/// Дорожки — из `Data/tracks`.
+/// Дорожки — из файлов прежней версии: база забирает их при открытии.
 #[tokio::test(flavor = "multi_thread")]
 async fn update_details_recomputes_voices() {
     const HASH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
@@ -366,7 +364,6 @@ async fn update_details_recomputes_voices() {
     let body = json!({"streams": [{"codec_type": "audio", "tags": {"title": "MVO Kerob"}}]});
     std::fs::write(dir.join(&HASH[2..3]).join(&HASH[3..]), body.to_string()).unwrap();
     let s = server(tmp.path(), "");
-    s.tracks.load().unwrap();
     let url = "https://rutor.test/1";
     let mut t = rec("rutor", url, "Монстры", "Monsters", T1);
     for (k, v) in [

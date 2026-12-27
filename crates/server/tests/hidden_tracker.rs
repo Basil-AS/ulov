@@ -11,7 +11,6 @@ use ulov_cron::Cron;
 use ulov_fetch::flare::{BoxFuture, V1Request, V1Response};
 use ulov_fetch::{Fetcher, FlareBackend};
 use ulov_filedb::Db;
-use ulov_filedb::tracks::TracksDb;
 use ulov_server::{Request, Server, VersionInfo};
 
 struct NoFlare;
@@ -72,7 +71,6 @@ async fn a_hidden_tracker_is_reported_once() {
     let s = Server::new(
         cfg.clone(),
         db.clone(),
-        Arc::new(TracksDb::new(dir.path())),
         VersionInfo {
             version: String::new(),
             git_sha: String::new(),

@@ -4,7 +4,8 @@
 //! строка — только строка, число из строки не разбирается.
 
 use serde_json::Value;
-use ulov_filedb::tracks::{self, TracksDb};
+use ulov_filedb::Db;
+use ulov_filedb::tracks;
 use ulov_filedb::{GoTime, Torrent, go_float_to_int, torrent_time_zoned};
 
 /// `asString` пакета `server`: строка — как есть, остальное — "".
@@ -141,8 +142,8 @@ pub fn to_string_slice_any(v: Option<&Value>) -> Option<Vec<String>> {
     }
 }
 
-/// `enrichTorrentWithTracks`: дорожки и языки из `Data/tracks`, если их нет в записи.
-pub fn enrich_with_tracks(t: &mut Torrent, db: &TracksDb) {
+/// `enrichTorrentWithTracks`: дорожки и языки из базы, если их нет в записи.
+pub fn enrich_with_tracks(t: &mut Torrent, db: &Db) {
     if !is_nil(t.get("ffprobe")) && !is_nil(t.get("languages")) {
         return;
     }
@@ -151,7 +152,7 @@ pub fn enrich_with_tracks(t: &mut Torrent, db: &TracksDb) {
         return;
     }
     let types = to_string_slice_any(t.get("types"));
-    let Some(streams) = db.get_by_magnet(magnet, types.as_deref()) else {
+    let Some(streams) = db.tracks_by_magnet(magnet, types.as_deref()) else {
         return;
     };
     if is_nil(t.get("ffprobe")) {

@@ -16,15 +16,16 @@
 //! - Раздача трекера одной студии (`VOICE_TRACKERS`) озвучена ею; Go знает из
 //!   таких только lostfilm и hdrezka.
 //! - Озвучки ищутся и в дорожках самой записи (`ffprobe` приходит с `/sync`), а
-//!   Go смотрит только `Data/tracks`.
+//!   Go смотрит только свою папку дорожек.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
 
+use crate::db::Db;
 use crate::gostr;
-use crate::tracks::{self, FfStream, FfTags, TracksDb};
+use crate::tracks::{self, FfStream, FfTags};
 use crate::value::{Torrent, as_string, as_string_slice, go_float_to_int};
 use crate::voicematch::{is_russian, is_ukrainian, match_voices};
 use crate::voices::VOICE_TRACKERS;
@@ -38,7 +39,7 @@ const MAX_SEASON_SPAN: i64 = 10_000;
 ///
 /// `tracks` — сведения о дорожках (`SetFFProbeLookup`): в названиях
 /// аудиодорожек тоже ищутся озвучки.
-pub fn update_full_details(t: &mut Torrent, tracks: Option<&TracksDb>) {
+pub fn update_full_details(t: &mut Torrent, db: Option<&Db>) {
     let title = as_string(t.get("title")).into_owned();
     if title.is_empty() {
         return;
@@ -67,7 +68,7 @@ pub fn update_full_details(t: &mut Torrent, tracks: Option<&TracksDb>) {
         && !RE_SDR.is_match(&title_lower);
     t.insert("videotype".into(), if hdr { "hdr" } else { "sdr" }.into());
 
-    let (voices, languages) = voices_and_languages(t, &title, &title_lower, tracks);
+    let (voices, languages) = voices_and_languages(t, &title, &title_lower, db);
     if !voices.is_empty() {
         t.insert("voices".into(), voices.into());
     }
@@ -105,12 +106,12 @@ pub(crate) fn needs_details(t: &Torrent) -> bool {
 /// поля не меняются (качество парсер мог взять не из названия). Нужно там, где
 /// ранний выход [`update_full_details`] оставил бы прежние: `/dev/updatedetails`
 /// и запись, пришедшая из `/sync` вместе с дорожками.
-pub fn recompute_voices(t: &mut Torrent, tracks: Option<&TracksDb>) {
+pub fn recompute_voices(t: &mut Torrent, db: Option<&Db>) {
     let title = as_string(t.get("title")).into_owned();
     if title.is_empty() {
         return;
     }
-    let (voices, languages) = voices_and_languages(t, &title, &gostr::to_lower(&title), tracks);
+    let (voices, languages) = voices_and_languages(t, &title, &gostr::to_lower(&title), db);
     for (key, list) in [("voices", voices), ("languages", languages)] {
         if list.is_empty() {
             t.remove(key);
@@ -125,7 +126,7 @@ fn voices_and_languages(
     t: &Torrent,
     title: &str,
     title_lower: &str,
-    tracks: Option<&TracksDb>,
+    db: Option<&Db>,
 ) -> (Vec<String>, Vec<String>) {
     let tracker_name = as_string(t.get("trackerName"));
 
@@ -153,15 +154,14 @@ fn voices_and_languages(
     }
     find(title, true, &mut voices);
 
-    // Дорожки самой записи, иначе — `Data/tracks`: у клиента `/sync` своих
+    // Дорожки самой записи, иначе — из базы: у клиента `/sync` своих
     // сведений о дорожках нет, их прислал сервер.
     let own = own_streams(t);
-    let streams = match (&own, tracks) {
+    let streams = match (&own, db) {
         (Some(own), _) => own.clone(),
-        (None, Some(tracks)) => {
+        (None, Some(db)) => {
             let types = as_string_slice(t.get("types"));
-            tracks
-                .get_by_magnet(&as_string(t.get("magnet")), types.as_deref())
+            db.tracks_by_magnet(&as_string(t.get("magnet")), types.as_deref())
                 .unwrap_or_default()
         }
         (None, None) => Vec::new(),
@@ -805,21 +805,19 @@ mod tests {
         }
     }
 
-    /// Дорожки: свои у записи, иначе из `Data/tracks`; только звуковые.
+    /// Дорожки: свои у записи, иначе из базы; только звуковые.
     #[test]
-    fn own_tracks_come_before_the_tracks_database() {
+    fn own_tracks_come_before_the_database() {
         const HASH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tracks").join(&HASH[..2]);
-        std::fs::create_dir_all(path.join(&HASH[2..3])).unwrap();
         let body = json!({"streams": [
             {"codec_type": "video", "tags": {"title": "Kerob"}},
             {"codec_type": "audio", "tags": {"title": "MVO Inter", "language": "fre"}},
             {"codec_type": "audio"},
         ]});
-        std::fs::write(path.join(&HASH[2..3]).join(&HASH[3..]), body.to_string()).unwrap();
-        let tracks = TracksDb::new(dir.path());
-        assert_eq!(tracks.load().unwrap(), 1);
+        let db = Db::open(ulov_config::Config::defaults(), dir.path()).unwrap();
+        let streams = tracks::parse_model(body.to_string().as_bytes()).unwrap();
+        db.save_tracks(HASH, &streams).unwrap();
         let full = |ffprobe: Value| {
             let mut t = json!({
                 "title": "Интерстеллар / Interstellar (2014) BDRip 1080p",
@@ -829,10 +827,10 @@ mod tests {
                 "ffprobe": ffprobe,
             });
             let t = t.as_object_mut().unwrap();
-            update_full_details(t, Some(&tracks));
+            update_full_details(t, Some(&db));
             lists(t)
         };
-        // Язык дорожек из `Data/tracks` ответы добавляют сами.
+        // Язык дорожек из базы ответы добавляют сами.
         for none in [Value::Null, json!([]), json!("x")] {
             assert_eq!(full(none), [json!(["Інтер"]), json!(["ukr"])]);
         }
@@ -846,7 +844,7 @@ mod tests {
             ])),
             [json!(["Пифагор"]), json!(["eng", "rus", "ukr"])]
         );
-        // Дорожка есть, но названия у неё нет: в `Data/tracks` не смотрим.
+        // Дорожка есть, но названия у неё нет: в базе не ищем.
         assert_eq!(
             full(json!([{"codec_type": "audio"}])),
             [json!([]), json!([])]

@@ -9,7 +9,6 @@ use std::sync::Arc;
 use axum::http::{HeaderMap, HeaderValue, Method};
 use regex::Regex;
 use serde_json::{Value, json};
-use ulov_filedb::tracks::TracksDb;
 use ulov_filedb::{Bucket, Db, GoTime, name_to_hash};
 use ulov_server::{Request, Server, VersionInfo};
 
@@ -102,14 +101,13 @@ fn server(dir: &Path, yaml: &str) -> Arc<Server> {
     let (cfg, warnings) = ulov_config::parse(yaml);
     assert!(warnings.is_empty(), "{warnings:?}");
     let db = Arc::new(Db::open(cfg.clone(), &data).unwrap());
-    let tracks = Arc::new(TracksDb::new(&data));
     let version = VersionInfo {
         version: "dev".into(),
         git_sha: "unknown".into(),
         git_branch: "unknown".into(),
         build_date: String::new(),
     };
-    let s = Server::new(cfg, db, tracks, version);
+    let s = Server::new(cfg, db, version);
     s.set_work_dir(dir);
     s
 }

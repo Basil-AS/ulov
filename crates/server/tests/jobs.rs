@@ -20,7 +20,6 @@ use ulov_fetch::flare::{BoxFuture, V1Request, V1Response};
 use ulov_fetch::{Fetcher, FlareBackend};
 use ulov_filedb::Db;
 use ulov_filedb::gotime::{self, GoTime};
-use ulov_filedb::tracks::TracksDb;
 use ulov_server::{Request, Response, Server, VersionInfo};
 
 struct NoFlare;
@@ -230,7 +229,6 @@ async fn background_jobs_and_parser_health_like_go() {
     let server = Server::new(
         cfg.clone(),
         db.clone(),
-        Arc::new(TracksDb::new(&data)),
         VersionInfo {
             version: "t".into(),
             git_sha: "t".into(),

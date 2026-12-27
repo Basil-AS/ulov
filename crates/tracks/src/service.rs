@@ -14,7 +14,6 @@ use futures_util::future::BoxFuture;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use ulov_filedb::Db;
-use ulov_filedb::tracks::TracksDb;
 
 use crate::Analyzer;
 use crate::manager::Manager;
@@ -27,14 +26,9 @@ const CONFIG_POLL: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(30 * 60);
 
 /// Работает до остановки (`stop`); начатая запись на диск доводится до конца.
-pub async fn run(
-    db: Arc<Db>,
-    tracks: Arc<TracksDb>,
-    data_dir: PathBuf,
-    stop: watch::Receiver<bool>,
-) {
+pub async fn run(db: Arc<Db>, data_dir: PathBuf, stop: watch::Receiver<bool>) {
     let prepare = || analyzer(data_dir.clone()).boxed();
-    supervise(&db, &tracks, &data_dir, stop, prepare).await;
+    supervise(&db, &data_dir, stop, prepare).await;
 }
 
 #[cfg(not(target_os = "freebsd"))]
@@ -57,7 +51,6 @@ type Prepared = BoxFuture<'static, Result<Arc<dyn Analyzer>, String>>;
 
 async fn supervise(
     db: &Arc<Db>,
-    tracks: &Arc<TracksDb>,
     data_dir: &Path,
     mut stop: watch::Receiver<bool>,
     prepare: impl Fn() -> Prepared,
@@ -68,7 +61,7 @@ async fn supervise(
             analyzer = ready(db, &prepare) => analyzer,
         };
         tracing::info!("tracks: analysis started");
-        let manager = Manager::new(db.clone(), tracks.clone(), data_dir, analyzer);
+        let manager = Manager::new(db.clone(), data_dir, analyzer);
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut loops = JoinSet::new();
         for task in TASKS {
@@ -175,8 +168,7 @@ mod tests {
                     *live.lock().unwrap() = Arc::downgrade(&analyzer);
                     std::future::ready(Ok(analyzer as Arc<dyn Analyzer>)).boxed()
                 };
-                let tracks = Arc::new(TracksDb::new(&data));
-                supervise(&db, &tracks, &data, stop_rx, prepare).await;
+                supervise(&db, &data, stop_rx, prepare).await;
             }
         });
         Bed {

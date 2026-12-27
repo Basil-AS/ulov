@@ -15,7 +15,6 @@ use std::sync::Arc;
 use ulov_config::{Config, parse_into};
 use ulov_fetch::CfAuto;
 use ulov_filedb::Db;
-use ulov_filedb::tracks::TracksDb;
 use ulov_server::{Server, VersionInfo};
 
 fn golden() -> PathBuf {
@@ -53,15 +52,13 @@ fn server(variant: &str, work: &Path) -> Arc<Server> {
     let warnings = parse_into(&text, &mut cfg);
     assert!(warnings.is_empty(), "{warnings:?}");
     let db = Arc::new(Db::open(cfg.clone(), dir).unwrap());
-    let tracks = Arc::new(TracksDb::new(dir));
-    tracks.load().unwrap();
     let version = VersionInfo {
         version: "dev".into(),
         git_sha: "unknown".into(),
         git_branch: "unknown".into(),
         build_date: String::new(),
     };
-    let s = Server::new(cfg, db, tracks, version);
+    let s = Server::new(cfg, db, version);
     s.set_work_dir(work);
     // Значки сайта свои, а на этих двух файлах эталон проверяет диапазоны.
     s.set_wwwroot(golden().join("wwwroot"));

@@ -14,7 +14,6 @@ mod support;
 use std::sync::Arc;
 
 use ulov_filedb::Db;
-use ulov_filedb::tracks::TracksDb;
 use ulov_server::{Server, VersionInfo};
 
 #[tokio::main]
@@ -26,15 +25,13 @@ async fn main() {
     };
     let cfg = ulov_config::Config::defaults();
     let db = Arc::new(Db::open(cfg.clone(), data).unwrap());
-    let tracks = Arc::new(TracksDb::new(data));
-    tracks.load().expect("tracks");
     let version = VersionInfo {
         version: "dev".into(),
         git_sha: "unknown".into(),
         git_branch: "unknown".into(),
         build_date: String::new(),
     };
-    let server = Server::new(cfg, db, tracks, version);
+    let server = Server::new(cfg, db, version);
     let cases: Vec<support::Case> =
         serde_json::from_slice(&std::fs::read(go).expect("ответы Go")).expect("JSON ответов Go");
     let out = support::compare(&cases, |_| server.clone()).await;

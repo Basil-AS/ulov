@@ -478,12 +478,12 @@ pub(crate) fn update_details(s: &Server, req: &Request) -> Result<Response, DbEr
         for t in bucket.values_mut().flatten() {
             let before = Arc::clone(t);
             let t = Arc::make_mut(t);
-            update_full_details(t, Some(s.tracks.as_ref()));
+            update_full_details(t, Some(&s.db));
             // У обработанной записи меняется только размер. Так и в Go, а в
             // C#-оригинале заново считается всё, и старые записи получают
             // озвучки по словарю. Качество остаётся прежним: часть парсеров
             // берёт его не из названия.
-            recompute_voices(t, Some(s.tracks.as_ref()));
+            recompute_voices(t, Some(&s.db));
             // Отличие от Go: запись, в которой ничего не поменялось, остаётся как
             // есть. Иначе вся база получала бы время «сейчас», и клиенты `/sync`
             // качали бы её заново.
