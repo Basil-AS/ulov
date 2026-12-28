@@ -32,6 +32,7 @@
 //!   гигабайт. Заодно анализ видит нынешние magnet и попытки. Раздача, которой в
 //!   базе больше нет, пропускается.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io::Write;
@@ -54,10 +55,11 @@ use crate::Analyzer;
 const START_DELAY: Duration = Duration::from_secs(20);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Запись базы в очереди прохода: 48 байт, ключ — общий с индексом.
+/// Запись базы в очереди прохода: 40 байт и ни одной строки.
 #[derive(Debug, Clone)]
 pub struct Queued {
-    key: Key,
+    /// Номер имени в базе ([`Db::key`]).
+    name: i64,
     /// Хеш адреса ([`url_id`]).
     url: u64,
     /// `None` — в magnet нет infohash.
@@ -67,7 +69,7 @@ pub struct Queued {
 }
 
 // Их миллионы, и живут они до 30 дней.
-const _: () = assert!(size_of::<Queued>() <= 48);
+const _: () = assert!(size_of::<Queued>() <= 40);
 
 /// Очередь прохода: записи по раздачам, от новых к старым.
 #[derive(Debug, Default)]
@@ -375,7 +377,7 @@ impl Manager {
         let max_attempts = self.db.config().tracks_attempt;
         let ages = Ages::new(now);
         let mut found: Vec<(GoTime, Queued)> = Vec::new();
-        for (item, bucket) in self.db.buckets() {
+        for (name, _, bucket) in self.db.numbered_buckets() {
             if *stop.borrow() {
                 break;
             }
@@ -392,7 +394,7 @@ impl Manager {
                     continue;
                 }
                 let queued = Queued {
-                    key: item.key.clone(),
+                    name,
                     url: url_id(url),
                     infohash: parse_info_hash(&magnet).ok().and_then(|h| info_hash(&h)),
                     first: false,
@@ -400,8 +402,8 @@ impl Manager {
                 found.push((torrent_time(t, "updateTime"), queued));
             }
         }
-        // У бакета адреса идут по порядку, а сортировка устойчива.
-        found.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.key.cmp(&y.key)));
+        // Сортировка устойчива: среди раздач с одним временем порядок — как в базе.
+        found.sort_by_key(|(updated, _)| Reverse(*updated));
 
         // Записи одной раздачи — подряд, на месте самой новой из них.
         let mut places: HashMap<InfoHash, usize> = HashMap::new();
@@ -417,7 +419,11 @@ impl Manager {
             })
             .collect();
         queue.sort_by_key(|(place, _)| *place);
-        Queue(queue.into_iter().map(|(_, queued)| queued).collect())
+        // В новую память: `collect` оставил бы очередь в памяти списка `found`, а она
+        // вдвое больше.
+        let mut out = Vec::with_capacity(queue.len());
+        out.extend(queue.into_iter().map(|(_, queued)| queued));
+        Queue(out.into_boxed_slice())
     }
 
     /// Раздача из очереди, какая она в базе сейчас. `None` — её там больше нет:
@@ -425,13 +431,16 @@ impl Manager {
     pub fn candidate(&self, torrent: &[Queued]) -> Option<Candidate> {
         let mut out: Option<Candidate> = None;
         // У соседних записей раздачи бакет часто один.
-        let mut open: Option<(&Key, Bucket)> = None;
+        let mut open: Option<(i64, Key, Bucket)> = None;
         for queued in torrent {
-            if open.as_ref().is_none_or(|(key, _)| **key != queued.key) {
-                let bucket = self.db.open_read(&queued.key);
-                open = Some((&queued.key, bucket.unwrap_or_default()));
+            if open.as_ref().is_none_or(|(name, ..)| *name != queued.name) {
+                let Ok(Some(key)) = self.db.key(queued.name) else {
+                    continue;
+                };
+                let bucket = self.db.open_read(&key).unwrap_or_default();
+                open = Some((queued.name, key, bucket));
             }
-            let (_, bucket) = open.as_ref()?;
+            let (_, key, bucket) = open.as_ref()?;
             let Some((url, Some(t))) = bucket.iter().find(|(url, _)| url_id(url) == queued.url)
             else {
                 continue;
@@ -443,7 +452,7 @@ impl Manager {
             }
             let attempt = as_int(t.get("ffprobe_tryingdata"));
             let record = Record {
-                key: queued.key.to_string(),
+                key: key.to_string(),
                 url: url.clone(),
                 magnet,
             };

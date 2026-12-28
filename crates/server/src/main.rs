@@ -19,6 +19,10 @@ use ulov_server::{Server, VersionInfo};
 
 /// Аллокатор musl не отдаёт системе память, занятую мелкими кусками вперемешку, а
 /// база — это они и есть: при 300 МБ живых данных процесс занимал полтора гигабайта.
+///
+/// Библиотеки на C (SQLite, zstd, BoringSSL) берут память у `malloc`, и он тоже отсюда:
+/// `override` в `Cargo.toml`. С `malloc` из musl один SQLite под поисками набирал
+/// больше гигабайта, а живых данных у него было 30 МБ.
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -411,6 +415,23 @@ async fn config_reloader(server: Arc<Server>, mut stop: tokio::sync::watch::Rece
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// У библиотек на C тот же аллокатор, что у Rust.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn c_libraries_use_the_same_allocator() {
+        unsafe extern "C" {
+            fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+        }
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        // SAFETY: память взята и отдана одной парой функций, соединение живо.
+        unsafe {
+            let ours = libc::malloc(1000);
+            assert!(mi_is_in_heap_region(ours));
+            libc::free(ours);
+            assert!(mi_is_in_heap_region(sqlite.handle().cast()));
+        }
+    }
 
     /// Копия дня появляется сразу после запуска, а не через час.
     #[tokio::test]

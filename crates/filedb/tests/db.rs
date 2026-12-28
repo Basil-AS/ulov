@@ -164,6 +164,21 @@ fn passes_over_many_keys() {
     let mut all: Vec<_> = db.buckets().map(|(e, _)| e.key.to_string()).collect();
     all.sort();
     assert_eq!(all, want);
+    // Номер каждого имени приводит обратно к ключу, пока имя есть.
+    let ids: Vec<_> = db
+        .numbered_buckets()
+        .map(|(id, e, b)| {
+            assert_eq!(title(&b, "u"), *e.key);
+            assert_eq!(db.key(id).unwrap().as_ref(), Some(&e.key));
+            (e.key, id)
+        })
+        .collect();
+    assert_eq!(ids.len(), 600);
+    let (key, id) = &ids[250];
+    db.save_bucket(key, Bucket::new(), at).unwrap();
+    assert_eq!(db.key(*id).unwrap(), None);
+    let t = json!({"url": "u", "title": key});
+    db.save_bucket(key, bucket("u", t), at).unwrap();
 
     // Частое слово (больше 5000 ключей) ищет обход половин — и находит первые.
     let base = Connection::open(tmp.path().join("ulov.db")).unwrap();

@@ -626,10 +626,20 @@ impl Base {
         })
     }
 
+    /// Ключ имени с номером `id`.
+    pub fn key(&self, id: i64) -> Result<Option<Key>> {
+        self.read(|conn, _| {
+            Ok(conn
+                .prepare_cached("SELECT key FROM names WHERE id=?1")?
+                .query_row([id], |r| r.get(0))
+                .optional()?)
+        })
+    }
+
     /// Бакеты имён с номерами от `from` до `to` (не включая): порция полного обхода.
     /// Бакет, который не читается, — ошибка на своём месте, испорченная запись —
     /// пропуск.
-    pub fn portion(&self, from: i64, to: i64) -> Result<Vec<(Entry, Result<Bucket>)>> {
+    pub fn portion(&self, from: i64, to: i64) -> Result<Vec<(i64, Entry, Result<Bucket>)>> {
         self.read(|conn, unpacker| {
             let mut q = conn.prepare_cached(&format!(
                 "SELECT n.key, n.updated, n.id, r.url, r.body FROM names n
@@ -637,15 +647,13 @@ impl Base {
                  WHERE n.id >= ?1 AND n.id < ?2 ORDER BY n.id"
             ))?;
             let mut rows = q.query([from, to])?;
-            let mut out: Vec<(Entry, Result<Bucket>)> = Vec::new();
-            let mut last = None;
+            let mut out: Vec<(i64, Entry, Result<Bucket>)> = Vec::new();
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(2)?;
-                if last != Some(id) {
-                    last = Some(id);
-                    out.push((Entry::from_row(row)?, Ok(Bucket::new())));
+                if out.last().is_none_or(|(last, ..)| *last != id) {
+                    out.push((id, Entry::from_row(row)?, Ok(Bucket::new())));
                 }
-                let Some((_, bucket)) = out.last_mut() else {
+                let Some((_, _, bucket)) = out.last_mut() else {
                     continue;
                 };
                 match (unpacker.sound_row(self, row, 3), &mut *bucket) {
@@ -851,7 +859,7 @@ impl Store {
         let last = self.last_name()?;
         let step = (last / 20).max(1);
         for from in (0..last).step_by(step as usize) {
-            for (_, bucket) in self.portion(from, from + step.min(500))? {
+            for (_, _, bucket) in self.portion(from, from + step.min(500))? {
                 for (url, t) in bucket.iter().flatten() {
                     if let Some(record) = t {
                         samples.push(record_json(url, record)?);

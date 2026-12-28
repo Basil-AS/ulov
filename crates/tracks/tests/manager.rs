@@ -295,10 +295,12 @@ fn time(s: &str) -> GoTime {
 
 // ------------------------------------------------------------ отбор
 
+type Found = (Result<String, String>, i64, Vec<Record>);
+
 /// Кандидаты Go с одним infohash — одна раздача: место — первого, попытки —
 /// наибольшие.
-fn grouped(g: &Golden, urls: &[String]) -> Vec<(Result<String, String>, i64, Vec<Record>)> {
-    let mut out: Vec<(Result<String, String>, i64, Vec<Record>)> = Vec::new();
+fn grouped(g: &Golden, urls: &[String]) -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
     for url in urls {
         let c = &g.candidates[url];
         let record = Record {
@@ -316,6 +318,23 @@ fn grouped(g: &Golden, urls: &[String]) -> Vec<(Result<String, String>, i64, Vec
         }
     }
     out
+}
+
+/// Порядок раздач с одним временем — порядок имён в базе, а он зависит от переноса
+/// (потоков несколько). Проверяет, что новые идут первыми, и ставит равных по ключу.
+fn by_key_within_a_time(db: &Db, mut found: Vec<Found>) -> Vec<Found> {
+    let updated = |r: &Record| {
+        let bucket = db.open_read(&r.key).unwrap();
+        ulov_filedb::torrent_time(bucket[&r.url].as_ref().unwrap(), "updateTime")
+    };
+    let place = |r: &Record| (std::cmp::Reverse(updated(r)), r.key.clone(), r.url.clone());
+    for (_, _, records) in &mut found {
+        assert!(records.is_sorted_by_key(|r| std::cmp::Reverse(updated(r))));
+        records.sort_by_key(place);
+    }
+    assert!(found.is_sorted_by_key(|(_, _, r)| std::cmp::Reverse(updated(&r[0]))));
+    found.sort_by_key(|(_, _, r)| place(&r[0]));
+    found
 }
 
 #[test]
@@ -336,6 +355,7 @@ fn candidates_like_go() {
             (want.len(), want.is_empty())
         );
         shared += want.iter().filter(|w| w.2.len() > 1).count();
+        let found = by_key_within_a_time(&s.db, found);
         assert_eq!(found, want, "now={} task={}", c.now, c.task);
     }
     assert!(g.collect.len() == 42 && shared > 5, "{shared}");
@@ -927,6 +947,77 @@ async fn the_queue_reads_torrents_when_their_turn_comes() {
     assert_eq!(s.messages(2).len(), 2 * 3 + 1);
 }
 
+/// Очередь помнит номер имени, а номер пропавшего имени достаётся следующему новому.
+/// Чужая раздача под ним не анализируется, та же самая — под новым ключом.
+#[tokio::test(start_paused = true)]
+async fn a_name_number_may_pass_to_another_name() {
+    let s = stand(config(), Fake::failing(), plain(1..=2));
+    let queue = s.manager.collect_candidates(2, time(NOW), &s.stop);
+    let (last, key) =
+        s.db.numbered_buckets()
+            .map(|(id, e, _)| (id, e.key))
+            .max()
+            .unwrap();
+    let n: u8 = key.strip_prefix("b:").unwrap().parse().unwrap();
+    let queued = queue
+        .torrents()
+        .find(|q| {
+            let c = s.manager.candidate(q).unwrap();
+            c.records[0].key == *key
+        })
+        .unwrap();
+    let bucket = s.db.open_read(&key).unwrap();
+    let put = |key: &str, bucket: Bucket| {
+        s.db.save_bucket(key, bucket, time("2026-03-31T11:00:00Z"))
+            .unwrap();
+    };
+    put(&key, Bucket::new());
+    assert_eq!(s.manager.candidate(queued), None);
+
+    let mut other = bucket.clone();
+    let t = other.values_mut().next().unwrap().as_mut().unwrap();
+    Arc::make_mut(t).insert("magnet".into(), magnet(9).into());
+    put("новое:имя", other);
+    assert_eq!(s.db.key(last).unwrap().as_deref(), Some("новое:имя"));
+    assert_eq!(s.manager.candidate(queued), None);
+
+    put("новое:имя", bucket);
+    let found = s.manager.candidate(queued).unwrap();
+    assert_eq!(found.infohash, Ok(hash(n)));
+    assert_eq!(found.records[0].key, "новое:имя");
+}
+
+/// Имя одной из записей раздачи пропало — остаются прочие.
+#[test]
+fn a_torrent_outlives_the_name_of_one_record() {
+    let newer = |n: u8| {
+        let mut t = torrent(1);
+        t["updateTime"] = torrent(n)["updateTime"].clone();
+        (n, t)
+    };
+    let s = stand(
+        config(),
+        Fake::failing(),
+        seeded(&[newer(1), newer(2), newer(3)]),
+    );
+    let queue = s.manager.collect_candidates(2, time(NOW), &s.stop);
+    let queued = queue.torrents().next().unwrap();
+    let keys = || {
+        let found = s.manager.candidate(queued)?;
+        Some(found.records.into_iter().map(|r| r.key).collect::<Vec<_>>())
+    };
+    assert_eq!(keys().unwrap(), ["b:3", "b:2", "b:1"]);
+    for (gone, left) in [
+        ("b:3", Some(vec!["b:2".to_owned(), "b:1".to_owned()])),
+        ("b:1", Some(vec!["b:2".to_owned()])),
+        ("b:2", None),
+    ] {
+        s.db.save_bucket(gone, Bucket::new(), time("2026-03-31T11:00:00Z"))
+            .unwrap();
+        assert_eq!(keys(), left, "{gone}");
+    }
+}
+
 /// Бакет, который не читается к концу анализа, проходу не мешает.
 #[tokio::test(start_paused = true)]
 async fn an_attempt_that_cannot_be_written_is_skipped() {
@@ -1070,12 +1161,15 @@ async fn waiting_for_the_analyzer_is_not_an_attempt() {
             manager.process_once(task, time(NOW), &mut stop).await
         });
         tokio::time::sleep(day * 6).await;
-        // Время обновления у всех одно, поэтому порядок — по ключу.
-        assert_eq!(s.attempt("b:1", "http://1"), 0, "{task}");
-        assert_eq!(fake.hashes(), [hash(1)], "{task}");
+        // Время обновления у всех одно: первой может быть любая.
+        let first = fake.hashes();
+        assert_eq!(first.len(), 1, "{task}");
+        let n = (1..=6).find(|n| first[0] == hash(*n)).unwrap();
+        let attempt = || s.attempt(&format!("b:{n}"), &format!("http://{n}"));
+        assert_eq!(attempt(), 0, "{task}");
         assert_eq!(pass.await.unwrap(), analyzed, "{task}");
         assert_eq!(fake.hashes().len(), analyzed, "{task}");
-        assert_eq!(s.attempt("b:1", "http://1"), i64::from(task != 1), "{task}");
+        assert_eq!(attempt(), i64::from(task != 1), "{task}");
         assert_eq!(
             s.messages(0).last().unwrap(),
             &format!("end typetask={task}")

@@ -199,6 +199,13 @@ impl Db {
     /// Все бакеты, кроме нечитаемых, порциями: база целиком в памяти не нужна.
     /// Записанное за время обхода в него может попасть, а может и нет.
     pub fn buckets(&self) -> impl Iterator<Item = (MasterEntry, Bucket)> + '_ {
+        self.numbered_buckets()
+            .map(|(_, entry, bucket)| (entry, bucket))
+    }
+
+    /// [`Db::buckets`] вместе с номерами имён: тому, кто запоминает много имён, номер
+    /// обходится дешевле ключа. Ключ по нему отдаёт [`Db::key`].
+    pub fn numbered_buckets(&self) -> impl Iterator<Item = (i64, MasterEntry, Bucket)> + '_ {
         /// Имён в порции.
         const PORTION: i64 = 200;
         let last = or_empty(self.store.last_name());
@@ -206,14 +213,20 @@ impl Db {
             let portion = or_empty(self.store.portion(from, from + PORTION));
             portion
                 .into_iter()
-                .filter_map(|(entry, bucket)| match bucket {
-                    Ok(bucket) => Some((entry.into(), bucket)),
+                .filter_map(|(id, entry, bucket)| match bucket {
+                    Ok(bucket) => Some((id, entry.into(), bucket)),
                     Err(e) => {
                         tracing::warn!("{}: {e}", entry.key);
                         None
                     }
                 })
         })
+    }
+
+    /// Ключ имени с номером `id`; `None` — такого имени больше нет. Номер пропавшего
+    /// имени потом может достаться другому.
+    pub fn key(&self, id: i64) -> Result<Option<Key>, DbError> {
+        self.store.key(id)
     }
 
     // ------------------------------------------------------------ запись
