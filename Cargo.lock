@@ -2450,7 +2450,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ulov-config"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "ulov-cron"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "axum",
  "btls",
@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "ulov-fetch"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "axum",
  "bytes",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "ulov-filedb"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "flate2",
  "htmlize",
@@ -2528,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "ulov-server"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "axum",
  "flate2",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "ulov-tracks"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "axum",
  "bytes",
